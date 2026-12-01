@@ -33,11 +33,10 @@ __all__ = (
 )
 
 
-def _populate_pre_save_fields(instance, data, time, using):
+def _populate_pre_save_fields(instance, data, time, using=None):
     """
-    Populate the fields which rely on pre_save() after replaying an INSERT. An auto_now/auto_now_add field takes the
-    value recorded in the raw change data, else `time` if given; any other field left empty is computed by its
-    pre_save(). Values are written with update() rather than another save(), and a missing value is never nulled.
+    Set the fields which rely on pre_save() on a replayed INSERT: the recorded value, else `time`, else pre_save().
+    Pass `using` once the row is saved to also write them to it with update(); a missing value is never nulled.
     """
     data = data or {}
     values = {}
@@ -51,10 +50,10 @@ def _populate_pre_save_fields(instance, data, time, using):
             continue
         if value not in field.empty_values and value != current:
             values[field.attname] = value
-    if values:
+    if values and using is not None:
         type(instance)._base_manager.using(using).filter(pk=instance.pk).update(**values)
-        for attname, value in values.items():
-            setattr(instance, attname, value)
+    for attname, value in values.items():
+        setattr(instance, attname, value)
 
 
 class ObjectChange(ObjectChange_):
@@ -138,16 +137,18 @@ class ObjectChange(ObjectChange_):
             # and route it through the "move existing node" path, which forces an UPDATE
             # with update_fields that matches zero rows and raises NotUpdated. Applying a
             # CREATE change is always an INSERT, so force_insert is correct here. (#610)
+            time = self.time or timezone.now()
             if isinstance(instance.object, MPTTModel):
                 clear_mptt_fields(instance.object)
                 instance.object.save(using=using, force_insert=True)
                 for accessor_name, object_list in (instance.m2m_data or {}).items():
                     getattr(instance.object, accessor_name).set(object_list)
+                # A real save() re-dates the object, so correct the saved row
+                _populate_pre_save_fields(instance.object, data, time, using)
             else:
+                # The raw save skips pre_save() and writes attribute values as-is, so set them first
+                _populate_pre_save_fields(instance.object, data, time)
                 instance.save(using=using)
-
-            # The raw save skips pre_save(), and the MPTT save re-dates the object; neither is in the change data
-            _populate_pre_save_fields(instance.object, data, self.time or timezone.now(), using)
 
         # Modifying an object
         elif self.action == ObjectChangeActionChoices.ACTION_UPDATE:
@@ -231,10 +232,10 @@ class ObjectChange(ObjectChange_):
             # bypassing any model-defined save() (e.g. schema DDL a save() override applies)
             # and skipping auto_now/auto_now_add. But a real save() on an adding instance
             # re-triggers auto_now/auto_now_add itself, overwriting created/last_updated
-            # with the current time -- restore the *original* values afterward, sourced
-            # from the raw prechange_data (diff_exclude_fields() strips them from
-            # prechange_data_clean, which is what `instance` was deserialized from, so
-            # they're never set on it in the first place).
+            # with the current time -- restore the values recorded in the raw prechange_data
+            # afterward (diff_exclude_fields() strips them from prechange_data_clean, which
+            # `instance` was deserialized from). A value that was not recorded, as
+            # last_updated is not by default, keeps the time set by save().
             if isinstance(instance, MPTTModel):
                 clear_mptt_fields(instance)
                 instance.save(using=using, force_insert=True)

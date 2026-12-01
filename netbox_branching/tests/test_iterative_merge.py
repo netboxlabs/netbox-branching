@@ -5,6 +5,7 @@ Tests for Branch merge functionality with common base class and iterative merge 
 import hashlib
 import unittest.mock
 import uuid
+from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
@@ -1244,6 +1245,41 @@ class BaseMergeTests(CableTestMixin):
         restored = Site.objects.get(pk=site.pk)
         self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
         self.assertIsNotNone(restored.last_updated)
+
+    def test_revert_restore_uses_recorded_last_updated(self):
+        """Restoring a deleted object keeps a last_updated recorded in its change data, MPTT models included. (#690)"""
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            region = Region.objects.create(name='Region 1', slug='region-1')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.get(pk=site.pk).delete()
+            Region.objects.get(pk=region.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        # Record last_updated, as CHANGELOG_SKIP_EMPTY_CHANGES=False does
+        last_updated = timezone.now() - timedelta(days=30)
+        changes = {}
+        for obj in (site, region):
+            change = branch.get_merged_changes().get(
+                changed_object_type=ContentType.objects.get_for_model(obj), changed_object_id=obj.pk, action='delete'
+            )
+            change.prechange_data['last_updated'] = last_updated.isoformat()
+            type(change).objects.filter(pk=change.pk).update(prechange_data=change.prechange_data)
+            changes[obj] = change
+
+        branch.revert(user=self.user, commit=True)
+
+        for obj, change in changes.items():
+            restored = type(obj).objects.get(pk=obj.pk)
+            self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
+            self.assertEqual(restored.last_updated, last_updated)
 
     def test_merge_create_populates_pre_save_fields(self):
         """
