@@ -1267,11 +1267,14 @@ class BaseMergeTests(CableTestMixin):
         last_updated = timezone.now() - timedelta(days=30)
         changes = {}
         for obj in (site, region):
-            change = branch.get_merged_changes().get(
+            # revert() replays the branch's own changes
+            change = branch.get_changes().get(
                 changed_object_type=ContentType.objects.get_for_model(obj), changed_object_id=obj.pk, action='delete'
             )
             change.prechange_data['last_updated'] = last_updated.isoformat()
-            type(change).objects.filter(pk=change.pk).update(prechange_data=change.prechange_data)
+            type(change).objects.using(branch.connection_name).filter(pk=change.pk).update(
+                prechange_data=change.prechange_data
+            )
             changes[obj] = change
 
         branch.revert(user=self.user, commit=True)
