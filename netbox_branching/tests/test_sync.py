@@ -17,6 +17,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import connections
 from django.test import RequestFactory
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 
 from core.models import ObjectChange as CoreObjectChange
 from dcim.choices import CableProfileChoices
@@ -163,6 +164,22 @@ class SyncTestCase(CableTestMixin, FastTeardownTransactionTestCase):
 
         branch.refresh_from_db()
         self.assertGreater(branch.last_sync, initial_last_sync)
+
+    def test_sync_create_populates_last_updated(self):
+        """A CREATE synced from main, whose change data has no last_updated by default, is dated in the branch."""
+        branch = self._create_and_provision_branch()
+
+        with event_tracking(self._make_request()):
+            site = Site.objects.create(name='Brand New', slug='brand-new')
+        change = branch.get_unsynced_changes().get(changed_object_id=site.pk, action='create')
+        self.assertNotIn('last_updated', change.postchange_data)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            synced = Site.objects.get(pk=site.pk)
+        self.assertEqual(synced.created, parse_datetime(change.postchange_data['created']))
+        self.assertEqual(synced.last_updated, change.time)
 
     def test_sync_counter_cache_in_create(self):
         """A CREATE whose recorded data already counts its children doesn't double the counter when synced."""

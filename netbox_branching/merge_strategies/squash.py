@@ -140,6 +140,7 @@ class CollapsedChange:
         )
         # Use last_change for migrate() to have the correct metadata
         dummy_change.pk = self.last_change.pk
+        dummy_change.time = self.last_change.time
         if self.final_action == ActionType.UPDATE:
             dummy_change.replay_fields = self.touched_fields
         return dummy_change

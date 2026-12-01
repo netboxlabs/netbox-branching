@@ -13,6 +13,7 @@ from django.db import connections
 from django.test import RequestFactory, SimpleTestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from core.models import DataFile, DataSource
 from dcim.choices import CableProfileChoices, DeviceFaceChoices, SubdeviceRoleChoices
@@ -1221,6 +1222,74 @@ class BaseMergeTests(CableTestMixin):
 
         site = Site.objects.get(id=site_id)
         self.assertLess(abs((site.created - original_created).total_seconds()), 0.01)
+
+    def test_revert_restore_keeps_last_updated(self):
+        """Restoring a deleted object whose change data has no last_updated (the default) must not null it. (#690)"""
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.get(pk=site.pk).delete()
+        change = self._assert_object_changes(branch, Site, site.pk, 1, ['delete']).get()
+        self.assertNotIn('last_updated', change.prechange_data)
+
+        branch.merge(user=self.user, commit=True)
+        branch.revert(user=self.user, commit=True)
+
+        restored = Site.objects.get(pk=site.pk)
+        self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
+        self.assertIsNotNone(restored.last_updated)
+
+    def test_merge_create_populates_pre_save_fields(self):
+        """
+        A merged CREATE keeps the values its change data recorded, dates a missing created/last_updated with the
+        change's time and recomputes any other pre_save() field left empty, as last_updated always is by default. (#690)
+        """
+        branch = self._create_and_provision_branch()
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with activate_branch(branch), event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            region = Region.objects.create(name='Region 1', slug='region-1')
+            device = Device.objects.create(
+                name='Device 1', site=site, device_type=self.device_type, role=self.device_role
+            )
+            complete = Interface.objects.create(device=device, name='eth1', type='1000base-t')
+            partial = Interface.objects.create(device=device, name='eth2', type='1000base-t')
+
+        changes = {
+            obj: self._assert_object_changes(branch, type(obj), obj.pk, 1, ['create']).get()
+            for obj in (region, complete, partial)
+        }
+        for change in changes.values():
+            self.assertNotIn('last_updated', change.postchange_data)
+
+        # A CREATE whose data also lacks created and _name, as reported from production
+        data = {k: v for k, v in changes[partial].postchange_data.items() if k not in ('created', '_name')}
+        type(changes[partial]).objects.using(branch.connection_name).filter(pk=changes[partial].pk).update(
+            postchange_data=data
+        )
+
+        branch.merge(user=self.user, commit=True)
+
+        # Both the raw save path (Interface) and the MPTT path (Region) keep the recorded created
+        for obj in (complete, region):
+            merged = type(obj).objects.get(pk=obj.pk)
+            self.assertEqual(merged.created, parse_datetime(changes[obj].postchange_data['created']))
+            self.assertEqual(merged.last_updated, changes[obj].time)
+        self.assertEqual(Interface.objects.get(pk=complete.pk)._name, complete._name)
+
+        merged = Interface.objects.get(pk=partial.pk)
+        self.assertEqual(merged.created, changes[partial].time)
+        self.assertEqual(merged.last_updated, changes[partial].time)
+        self.assertEqual(merged._name, partial._name)
 
     def test_merge_many_to_many_tags(self):
         """

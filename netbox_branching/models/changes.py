@@ -7,13 +7,12 @@ from django.contrib.contenttypes.models import ContentType
 from django.contrib.postgres.fields import ArrayField
 from django.db import DEFAULT_DB_ALIAS, models
 from django.urls import reverse
-from django.utils.dateparse import parse_datetime
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from mptt.models import MPTTModel
 
 from core.choices import ObjectChangeActionChoices
 from core.models import ObjectChange as ObjectChange_
-from netbox.models.features import ChangeLoggingMixin
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.utilities import (
     clear_mptt_fields,
@@ -34,33 +33,28 @@ __all__ = (
 )
 
 
-def _prechange_changelog_timestamps(instance, payload):
-    """Read created/last_updated from a raw (un-cleaned) ObjectChange payload.
-    diff_exclude_fields() strips both from the *_clean view used for diffing
-    and deserializing, so a deserialized instance never has them regardless of
-    what the change actually recorded -- but the raw JSON payload still does.
-    None for a model without these fields."""
-    if not isinstance(instance, ChangeLoggingMixin):
-        return None
-    payload = payload or {}
-    return (
-        parse_datetime(payload['created']) if payload.get('created') else None,
-        parse_datetime(payload['last_updated']) if payload.get('last_updated') else None,
-    )
-
-
-def _restore_changelog_timestamps(instance, snapshot, using):
-    """Write a timestamp snapshot back after a real save(), via a targeted
-    update() rather than another save()."""
-    if snapshot is None:
-        return
-    created, last_updated = snapshot
-    type(instance)._base_manager.using(using).filter(pk=instance.pk).update(
-        created=created,
-        last_updated=last_updated,
-    )
-    instance.created = created
-    instance.last_updated = last_updated
+def _populate_pre_save_fields(instance, data, time, using):
+    """
+    Populate the fields which rely on pre_save() after replaying an INSERT. An auto_now/auto_now_add field takes the
+    value recorded in the raw change data, else `time` if given; any other field left empty is computed by its
+    pre_save(). Values are written with update() rather than another save(), and a missing value is never nulled.
+    """
+    data = data or {}
+    values = {}
+    for field in instance._meta.concrete_fields:
+        current = getattr(instance, field.attname)
+        if getattr(field, 'auto_now', False) or getattr(field, 'auto_now_add', False):
+            value = field.to_python(data.get(field.name) or time)
+        elif current in field.empty_values:
+            value = field.pre_save(instance, add=True)
+        else:
+            continue
+        if value not in field.empty_values and value != current:
+            values[field.attname] = value
+    if values:
+        type(instance)._base_manager.using(using).filter(pk=instance.pk).update(**values)
+        for attname, value in values.items():
+            setattr(instance, attname, value)
 
 
 class ObjectChange(ObjectChange_):
@@ -152,6 +146,9 @@ class ObjectChange(ObjectChange_):
             else:
                 instance.save(using=using)
 
+            # The raw save skips pre_save(), and the MPTT save re-dates the object; neither is in the change data
+            _populate_pre_save_fields(instance.object, data, self.time or timezone.now(), using)
+
         # Modifying an object
         elif self.action == ObjectChangeActionChoices.ACTION_UPDATE:
             try:
@@ -238,7 +235,6 @@ class ObjectChange(ObjectChange_):
             # from the raw prechange_data (diff_exclude_fields() strips them from
             # prechange_data_clean, which is what `instance` was deserialized from, so
             # they're never set on it in the first place).
-            timestamps = _prechange_changelog_timestamps(instance, self.prechange_data)
             if isinstance(instance, MPTTModel):
                 clear_mptt_fields(instance)
                 instance.save(using=using, force_insert=True)
@@ -246,7 +242,7 @@ class ObjectChange(ObjectChange_):
                 instance.save(using=using)
             for accessor_name, object_list in (deserialized.m2m_data or {}).items():
                 getattr(instance, accessor_name).set(object_list)
-            _restore_changelog_timestamps(instance, timestamps, using)
+            _populate_pre_save_fields(instance, self.prechange_data, None, using)
 
     undo.alters_data = True
 
