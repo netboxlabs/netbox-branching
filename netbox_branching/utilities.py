@@ -531,7 +531,7 @@ def _deep_merge_dict(target, source):
     return target
 
 
-def update_object(instance, data, using):
+def update_object(instance, data, using, released_values=None):
     """
     Set an attribute on an object depending on the type of model field.
 
@@ -542,12 +542,16 @@ def update_object(instance, data, using):
 
     The migrator hook is internal and subject to change; external plugins
     should not rely on it.
+
+    ``released_values`` holds unique values UniqueValueReleaser NULLed in the row; the snapshot logs them instead.
     """
     # Avoid AppRegistryNotReady exception
     from taggit.managers import TaggableManager
 
     logger = logging.getLogger('netbox_branching.utilities.update_object')
     instance.snapshot()
+    if released_values:
+        instance._prechange_snapshot.update(released_values)
     m2m_assignments = {}
 
     data = resolve_objectchange_field_migration(type(instance), data)
@@ -616,6 +620,7 @@ class UniqueValueReleaser:
     """
 
     def __init__(self, changes, reverse=False):
+        self.changes = changes
         self.targets = {}  # index -> (moved unique field values, full target snapshot)
         self.pending = defaultdict(list)  # (model, pk) -> [(index, moved unique field values)]
         for index, change in enumerate(changes):
@@ -664,10 +669,20 @@ class UniqueValueReleaser:
             holders = manager.filter(**lookup).exclude(pk=change.changed_object_id)
             if constraint.condition is not None:
                 holders = holders.filter(constraint.condition)
-            for pk in holders.values_list('pk', flat=True):
+            for pk, original in holders.values_list('pk', field.attname):
                 if self._moves_away(model, pk, field.name, value, index):
                     logger.debug(f'Releasing {field.name}={value!r} from {model._meta.verbose_name} {pk}')
                     manager.filter(pk=pk).update(**{field.attname: None})
+                    self._keep_original(model, pk, field.name, original, index)
+
+    def _keep_original(self, model, pk, field_name, original, index):
+        # The holder's next change snapshots the NULLed row, so hand it the released value to log as prechange
+        for change in self.changes[index + 1 :]:
+            if change.changed_object_type.model_class() is model and change.changed_object_id == pk:
+                if change.released_values is None:
+                    change.released_values = {}
+                change.released_values.setdefault(field_name, original)
+                return
 
 
 def record_applied_change(instance, branch, **kwargs):

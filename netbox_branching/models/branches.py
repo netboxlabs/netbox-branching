@@ -721,6 +721,7 @@ class Branch(JobsMixin, PrimaryModel):
         try:
             before = model_class.objects.using(self.connection_name).get(pk=object_id)
             prechange_data = _serialize_for_sync(before)
+            prechange_data.update(change.released_values or {})
         except model_class.DoesNotExist:
             # Branch already removed the object; let apply() handle it via skip_missing
             change.apply(self, using=self.connection_name, logger=logger, skip_missing=True)

@@ -14,7 +14,7 @@ from django.test import RequestFactory, SimpleTestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from core.models import DataFile, DataSource
+from core.models import DataFile, DataSource, ObjectChange
 from dcim.choices import CableProfileChoices, DeviceFaceChoices, SubdeviceRoleChoices
 from dcim.models import (
     Cable,
@@ -1438,12 +1438,20 @@ class BaseMergeTests(CableTestMixin):
             for member in members:
                 member.save()
 
+        def assert_logged_positions(device, pre, post):
+            # Main logs the original positions, not the NULL the replay freed them with
+            change = ObjectChange.objects.filter(changed_object_id=device.pk, request_id=request.id).latest('pk')
+            self.assertEqual(change.prechange_data['vc_position'], pre)
+            self.assertEqual(change.postchange_data['vc_position'], post)
+
         branch.merge(user=self.user, commit=True)
 
         device1.refresh_from_db()
         device2.refresh_from_db()
         self.assertEqual(device1.vc_position, 2)
         self.assertEqual(device2.vc_position, 1)
+        assert_logged_positions(device1, 1, 2)
+        assert_logged_positions(device2, 2, 1)
 
         branch.revert(user=self.user, commit=True)
 
@@ -1451,6 +1459,8 @@ class BaseMergeTests(CableTestMixin):
         device2.refresh_from_db()
         self.assertEqual(device1.vc_position, 1)
         self.assertEqual(device2.vc_position, 2)
+        assert_logged_positions(device1, 2, 1)
+        assert_logged_positions(device2, 1, 2)
 
     # -------------------------------------------------------------------------
     # Cable replay scenarios. Refs: #150, #469, #687

@@ -70,6 +70,8 @@ class ObjectChange(ObjectChange_):
 
     # Set by the squash strategy, see get_merge_data()
     replay_fields = ()
+    # Set by UniqueValueReleaser: {field name: value} NULLed in the row before this change replays
+    released_values = None
 
     class Meta:
         proxy = True
@@ -159,7 +161,7 @@ class ObjectChange(ObjectChange_):
                 logger.debug(f'Updating {model._meta.verbose_name} {instance}')
                 # Use a deletion-aware payload (pre -> post) rather than diff()['post'],
                 # which cannot represent removed nested JSON keys. (#592)
-                update_object(instance, self.get_merge_data(), using=using)
+                update_object(instance, self.get_merge_data(), using=using, released_values=self.released_values)
             except model.DoesNotExist:
                 if skip_missing:
                     logger.debug(f'{model._meta.verbose_name} ID {self.changed_object_id} already deleted; skipping')
@@ -201,7 +203,9 @@ class ObjectChange(ObjectChange_):
         elif self.action == ObjectChangeActionChoices.ACTION_UPDATE:
             instance = model.objects.using(using).get(pk=self.changed_object_id)
             # Reverse direction (post -> pre); keys the branch added are removed. (#592)
-            update_object(instance, self.get_merge_data(reverse=True), using=using)
+            update_object(
+                instance, self.get_merge_data(reverse=True), using=using, released_values=self.released_values
+            )
 
         # Restoring a deleted object
         elif self.action == ObjectChangeActionChoices.ACTION_DELETE:
