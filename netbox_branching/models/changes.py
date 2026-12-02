@@ -5,6 +5,7 @@ from functools import cached_property
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.postgres.fields import ArrayField
+from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 from django.urls import reverse
 from django.utils import timezone
@@ -38,6 +39,8 @@ def _populate_pre_save_fields(instance, data, time, using=None, modified=None):
     Set the fields which rely on pre_save() on a replayed INSERT: the recorded value, else `time`, else pre_save().
     Pass `using` once the row is saved to also write them to it with update(); a missing value is never nulled.
     `modified` dates the auto_now fields in place of their recorded value.
+    pre_save() is only called on empty fields whose class overrides it; a malformed recorded timestamp falls back to
+    `time`.
     """
     data = data or {}
     values = {}
@@ -49,8 +52,11 @@ def _populate_pre_save_fields(instance, data, time, using=None, modified=None):
         if modified and getattr(field, 'auto_now', False):
             value = field.to_python(modified)
         elif getattr(field, 'auto_now', False) or getattr(field, 'auto_now_add', False):
-            value = field.to_python(data.get(field.name) or time)
-        elif current in field.empty_values:
+            try:
+                value = field.to_python(data.get(field.name) or time)
+            except ValidationError:
+                value = field.to_python(time)
+        elif current in field.empty_values and type(field).pre_save is not models.Field.pre_save:
             value = field.pre_save(instance, add=True)
         else:
             continue

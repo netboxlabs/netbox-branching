@@ -42,6 +42,7 @@ class CollapsedChange:
         self.prechange_data = {}
         self.postchange_data = {}
         self.last_change = None  # The most recent ObjectChange (for metadata)
+        self.first_change_time = None  # Time of the first ObjectChange
         self.synthetic = False  # True for UPDATEs injected by cycle breaking
         self.touched_fields = set()  # Fields altered by any individual UPDATE, even if net unchanged
 
@@ -120,6 +121,7 @@ class CollapsedChange:
     def _set_initial_data(self, change):
         """Helper to set initial pre/postchange data for first CREATE or UPDATE."""
         self.prechange_data = change.prechange_data or {}
+        self.first_change_time = change.time
         if change.postchange_data:
             self.postchange_data.update(change.postchange_data)
 
@@ -140,7 +142,8 @@ class CollapsedChange:
         )
         # Use last_change for migrate() to have the correct metadata
         dummy_change.pk = self.last_change.pk
-        dummy_change.time = self.last_change.time
+        # A collapsed CREATE is dated by the CREATE itself, not by a later update
+        dummy_change.time = self.first_change_time if self.final_action == ActionType.CREATE else self.last_change.time
         if self.final_action == ActionType.UPDATE:
             dummy_change.replay_fields = self.touched_fields
         return dummy_change

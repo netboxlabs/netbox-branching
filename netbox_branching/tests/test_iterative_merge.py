@@ -1337,6 +1337,47 @@ class BaseMergeTests(CableTestMixin):
         self.assertGreaterEqual(merged.last_updated, merge_started)
         self.assertEqual(merged._name, partial._name)
 
+    def test_merge_create_then_update_dates_created_from_create(self):
+        """A created missing from the change data is dated by the CREATE, not by a later update of the object."""
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        self._edit_description(branch, Site, site.pk, 'Updated')
+
+        create, update = self._assert_object_changes(branch, Site, site.pk, 2, ['create', 'update']).order_by('time')
+        changes = type(create).objects.using(branch.connection_name)
+        for change in (create, update):
+            data = {k: v for k, v in change.postchange_data.items() if k != 'created'}
+            changes.filter(pk=change.pk).update(postchange_data=data)
+        changes.filter(pk=update.pk).update(time=create.time + timedelta(hours=1))
+
+        branch.merge(user=self.user, commit=True)
+
+        merged = Site.objects.get(pk=site.pk)
+        self.assertEqual(merged.description, 'Updated')
+        self.assertEqual(merged.created, create.time)
+
+    def test_revert_restore_ignores_malformed_timestamp(self):
+        """A malformed timestamp in the change data doesn't fail the restore of a deleted object."""
+        with event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            Site.objects.get(pk=site.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        # revert() replays the branch's own changes
+        change = branch.get_changes().get(changed_object_id=site.pk, action='delete')
+        data = {**change.prechange_data, 'created': 'not-a-date', 'last_updated': 'not-a-date'}
+        type(change).objects.using(branch.connection_name).filter(pk=change.pk).update(prechange_data=data)
+
+        branch.revert(user=self.user, commit=True)
+
+        restored = Site.objects.get(pk=site.pk)
+        self.assertIsNotNone(restored.created)
+        self.assertIsNotNone(restored.last_updated)
+
     def test_merge_many_to_many_tags(self):
         """
         Test adding and removing many-to-many relationships (tags on site).
