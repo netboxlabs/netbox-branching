@@ -33,16 +33,22 @@ __all__ = (
 )
 
 
-def _populate_pre_save_fields(instance, data, time, using=None):
+def _populate_pre_save_fields(instance, data, time, using=None, modified=None):
     """
     Set the fields which rely on pre_save() on a replayed INSERT: the recorded value, else `time`, else pre_save().
     Pass `using` once the row is saved to also write them to it with update(); a missing value is never nulled.
+    `modified` dates the auto_now fields in place of their recorded value.
     """
     data = data or {}
     values = {}
     for field in instance._meta.concrete_fields:
+        # Reading a generated field on an unsaved instance queries for a row which does not exist yet
+        if field.generated:
+            continue
         current = getattr(instance, field.attname)
-        if getattr(field, 'auto_now', False) or getattr(field, 'auto_now_add', False):
+        if modified and getattr(field, 'auto_now', False):
+            value = field.to_python(modified)
+        elif getattr(field, 'auto_now', False) or getattr(field, 'auto_now_add', False):
             value = field.to_python(data.get(field.name) or time)
         elif current in field.empty_values:
             value = field.pre_save(instance, add=True)
@@ -124,6 +130,10 @@ class ObjectChange(ObjectChange_):
                 instance = deserialize_object(model, data, pk=self.changed_object_id)
             full_clean_with_file_check(instance.object, logger)
 
+            # A merge changes the row in main now; a sync copies a row which main has already dated
+            time = self.time or timezone.now()
+            modified = timezone.now() if using == DEFAULT_DB_ALIAS else None
+
             # For MPTT models, clear the tree fields and bypass the raw save path so
             # MPTT recomputes them against the local tree state. The values captured in
             # postchange_data come from the source schema, where MPTT may have renumbered
@@ -137,17 +147,16 @@ class ObjectChange(ObjectChange_):
             # and route it through the "move existing node" path, which forces an UPDATE
             # with update_fields that matches zero rows and raises NotUpdated. Applying a
             # CREATE change is always an INSERT, so force_insert is correct here. (#610)
-            time = self.time or timezone.now()
             if isinstance(instance.object, MPTTModel):
                 clear_mptt_fields(instance.object)
                 instance.object.save(using=using, force_insert=True)
                 for accessor_name, object_list in (instance.m2m_data or {}).items():
                     getattr(instance.object, accessor_name).set(object_list)
                 # A real save() re-dates the object, so correct the saved row
-                _populate_pre_save_fields(instance.object, data, time, using)
+                _populate_pre_save_fields(instance.object, data, time, using, modified=modified)
             else:
                 # The raw save skips pre_save() and writes attribute values as-is, so set them first
-                _populate_pre_save_fields(instance.object, data, time)
+                _populate_pre_save_fields(instance.object, data, time, modified=modified)
                 instance.save(using=using)
 
         # Modifying an object

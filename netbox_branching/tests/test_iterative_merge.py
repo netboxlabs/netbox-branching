@@ -1286,8 +1286,8 @@ class BaseMergeTests(CableTestMixin):
 
     def test_merge_create_populates_pre_save_fields(self):
         """
-        A merged CREATE keeps the values its change data recorded, dates a missing created/last_updated with the
-        change's time and recomputes any other pre_save() field left empty, as last_updated always is by default. (#690)
+        A merged CREATE keeps the values its change data recorded, dates a missing created with the change's time and
+        last_updated with the time of the merge, and recomputes any other pre_save() field left empty. (#690)
         """
         branch = self._create_and_provision_branch()
         request = RequestFactory().get(reverse('home'))
@@ -1316,18 +1316,25 @@ class BaseMergeTests(CableTestMixin):
             postchange_data=data
         )
 
+        # A last_updated recorded in the branch must not date the row in main either
+        data = {**changes[complete].postchange_data, 'last_updated': (timezone.now() - timedelta(days=30)).isoformat()}
+        type(changes[complete]).objects.using(branch.connection_name).filter(pk=changes[complete].pk).update(
+            postchange_data=data
+        )
+
+        merge_started = timezone.now()
         branch.merge(user=self.user, commit=True)
 
         # Both the raw save path (Interface) and the MPTT path (Region) keep the recorded created
         for obj in (complete, region):
             merged = type(obj).objects.get(pk=obj.pk)
             self.assertEqual(merged.created, parse_datetime(changes[obj].postchange_data['created']))
-            self.assertEqual(merged.last_updated, changes[obj].time)
+            self.assertGreaterEqual(merged.last_updated, merge_started)
         self.assertEqual(Interface.objects.get(pk=complete.pk)._name, complete._name)
 
         merged = Interface.objects.get(pk=partial.pk)
         self.assertEqual(merged.created, changes[partial].time)
-        self.assertEqual(merged.last_updated, changes[partial].time)
+        self.assertGreaterEqual(merged.last_updated, merge_started)
         self.assertEqual(merged._name, partial._name)
 
     def test_merge_many_to_many_tags(self):
