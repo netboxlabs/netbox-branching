@@ -1,21 +1,21 @@
 import datetime
 import logging
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 
 from asgiref.local import Local
 from django.apps import apps
 from django.contrib import messages
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
 from django.db import connection, connections
-from django.db.models import ForeignKey, ManyToManyField
+from django.db.models import ForeignKey, ManyToManyField, UniqueConstraint
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from core.choices import JobStatusChoices
+from core.choices import JobStatusChoices, ObjectChangeActionChoices
 from netbox.plugins import get_plugin_config
 from netbox.utils import register_request_processor
 
@@ -55,6 +55,7 @@ __all__ = (
     'ChangeSummary',
     'DynamicSchemaDict',
     'ListHandler',
+    'UniqueValueReleaser',
     'activate_branch',
     'clear_mptt_fields',
     'close_old_branch_connections',
@@ -590,6 +591,83 @@ def update_object(instance, data, using):
 
     for m2m_manager, value in m2m_assignments.items():
         m2m_manager.set(value)
+
+
+@cache
+def _nullable_unique_fields(model):
+    """
+    Return (field, constraint) for each nullable field of the model's UniqueConstraints whose NULLs are distinct.
+    """
+    return tuple(
+        (field, constraint)
+        for constraint in model._meta.constraints
+        if isinstance(constraint, UniqueConstraint) and constraint.fields and constraint.nulls_distinct is not False
+        for field in (model._meta.get_field(name) for name in constraint.fields)
+        if field.null
+    )
+
+
+class UniqueValueReleaser:
+    """
+    Replays the unlogged step that lets a group of UPDATEs hand unique values between objects (e.g. swapping
+    positions): before an UPDATE writes a value held by another object whose own later UPDATE in the group moves
+    it away, that object's field is NULLed with a queryset update, skipping validation and signals as the source
+    did. Each change is validated on its own, so replaying the UPDATEs alone would collide.
+    """
+
+    def __init__(self, changes, reverse=False):
+        self.targets = {}  # index -> (moved unique field values, full target snapshot)
+        self.pending = defaultdict(list)  # (model, pk) -> [(index, moved unique field values)]
+        for index, change in enumerate(changes):
+            if change.action != ObjectChangeActionChoices.ACTION_UPDATE:
+                continue
+            model = change.changed_object_type.model_class()
+            # Raw snapshots: the cached *_clean views must not be built before apply() runs data migrators
+            source, target = change.prechange_data or {}, change.postchange_data or {}
+            if reverse:
+                source, target = target, source
+            moved = {
+                field.name: target[field.name]
+                for field, _ in _nullable_unique_fields(model)
+                if field.name in target and target[field.name] != source.get(field.name)
+            }
+            if moved:
+                self.targets[index] = (moved, target)
+                self.pending[(model, change.changed_object_id)].append((index, moved))
+
+    def _moves_away(self, model, pk, field_name, value, index):
+        return any(
+            i > index and field_name in moved and moved[field_name] != value
+            for i, moved in self.pending.get((model, pk), ())
+        )
+
+    def release(self, index, change, using, logger):
+        """
+        Free the unique values the UPDATE at ``index`` writes, before it is applied.
+        """
+        if index not in self.targets:
+            return
+        moved, target = self.targets[index]
+        model = change.changed_object_type.model_class()
+        manager = model._base_manager.using(using)
+        for field, constraint in _nullable_unique_fields(model):
+            if (value := moved.get(field.name)) is None:
+                continue
+            fields = [model._meta.get_field(name) for name in constraint.fields]
+            lookup = {f.attname: target[f.name] for f in fields if f.name in target}
+            if missing := [f.attname for f in fields if f.attname not in lookup]:
+                if (current := manager.filter(pk=change.changed_object_id).values(*missing).first()) is None:
+                    continue
+                lookup.update(current)
+            if None in lookup.values():
+                continue
+            holders = manager.filter(**lookup).exclude(pk=change.changed_object_id)
+            if constraint.condition is not None:
+                holders = holders.filter(constraint.condition)
+            for pk in holders.values_list('pk', flat=True):
+                if self._moves_away(model, pk, field.name, value, index):
+                    logger.debug(f'Releasing {field.name}={value!r} from {model._meta.verbose_name} {pk}')
+                    manager.filter(pk=pk).update(**{field.attname: None})
 
 
 def record_applied_change(instance, branch, **kwargs):

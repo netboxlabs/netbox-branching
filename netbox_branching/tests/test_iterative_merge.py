@@ -1399,6 +1399,59 @@ class BaseMergeTests(CableTestMixin):
         self.assertEqual(device2.virtual_chassis_id, vc_id)
         self.assertEqual(vc.master_id, device1_id)
 
+    def test_merge_virtual_chassis_position_swap(self):
+        """
+        Members swapping positions the way the virtual chassis edit view does it: the positions are freed by an
+        unlogged queryset update, so the changelog holds only two UPDATEs, each colliding with the other member.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='Test VC')
+        device1 = Device.objects.create(
+            name='Member 1',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=1,
+        )
+        device2 = Device.objects.create(
+            name='Member 2',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=2,
+        )
+
+        branch = self._create_and_provision_branch()
+
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with activate_branch(branch), event_tracking(request):
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        branch.merge(user=self.user, commit=True)
+
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual(device1.vc_position, 2)
+        self.assertEqual(device2.vc_position, 1)
+
+        branch.revert(user=self.user, commit=True)
+
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual(device1.vc_position, 1)
+        self.assertEqual(device2.vc_position, 2)
+
     # -------------------------------------------------------------------------
     # Cable replay scenarios. Refs: #150, #469, #687
     # -------------------------------------------------------------------------
