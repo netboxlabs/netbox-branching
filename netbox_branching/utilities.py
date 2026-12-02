@@ -616,11 +616,13 @@ class UniqueValueReleaser:
     Replays the unlogged step that lets a group of UPDATEs hand unique values between objects (e.g. swapping
     positions): before an UPDATE writes a value held by another object whose own later UPDATE in the group moves
     it away, that object's field is NULLed with a queryset update, skipping validation and signals as the source
-    did. Each change is validated on its own, so replaying the UPDATEs alone would collide.
+    did. Each change is validated on its own, so replaying the UPDATEs alone would collide. Replay order is never
+    changed; with ``per_request``, only a later UPDATE from the same request counts as moving the value away.
     """
 
-    def __init__(self, changes, reverse=False):
+    def __init__(self, changes, reverse=False, per_request=False):
         self.changes = changes
+        self.per_request = per_request
         self.targets = {}  # index -> (moved unique field values, full target snapshot)
         self.pending = defaultdict(list)  # (model, pk) -> [(index, moved unique field values)]
         for index, change in enumerate(changes):
@@ -641,8 +643,12 @@ class UniqueValueReleaser:
                 self.pending[(model, change.changed_object_id)].append((index, moved))
 
     def _moves_away(self, model, pk, field_name, value, index):
+        request_id = self.changes[index].request_id
         return any(
-            i > index and field_name in moved and moved[field_name] != value
+            i > index
+            and field_name in moved
+            and moved[field_name] != value
+            and (not self.per_request or self.changes[i].request_id == request_id)
             for i, moved in self.pending.get((model, pk), ())
         )
 

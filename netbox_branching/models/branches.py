@@ -8,8 +8,6 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import timedelta
 from functools import cached_property, partial
-from itertools import groupby
-from operator import attrgetter
 
 from django.apps import apps
 from django.conf import settings
@@ -992,22 +990,21 @@ class Branch(JobsMixin, PrimaryModel):
                 sync_buffer = {}
 
                 # Apply each change from the main schema, freeing unique values handed between objects per request
-                for _, group in groupby(changes, key=attrgetter('request_id')):
-                    group = list(group)
-                    releaser = UniqueValueReleaser(group)
-                    for index, change in enumerate(group):
-                        model_class = change.changed_object_type.model_class()
-                        models.add(model_class)
-                        if change.action == ObjectChangeActionChoices.ACTION_DELETE:
-                            cascade_models = self._handle_sync_delete(
-                                change, branchable_models, user, logger, request_id=request_id
-                            )
-                            models.update(cascade_models)
-                            # A buffered synthetic UPDATE is invalidated by a later DELETE.
-                            sync_buffer.pop((change.changed_object_type_id, change.changed_object_id), None)
-                        else:
-                            releaser.release(index, change, self.connection_name, logger)
-                            self._apply_sync_update(change, logger, touched_object_keys, sync_buffer)
+                changes = list(changes)
+                releaser = UniqueValueReleaser(changes, per_request=True)
+                for index, change in enumerate(changes):
+                    model_class = change.changed_object_type.model_class()
+                    models.add(model_class)
+                    if change.action == ObjectChangeActionChoices.ACTION_DELETE:
+                        cascade_models = self._handle_sync_delete(
+                            change, branchable_models, user, logger, request_id=request_id
+                        )
+                        models.update(cascade_models)
+                        # A buffered synthetic UPDATE is invalidated by a later DELETE.
+                        sync_buffer.pop((change.changed_object_type_id, change.changed_object_id), None)
+                    else:
+                        releaser.release(index, change, self.connection_name, logger)
+                        self._apply_sync_update(change, logger, touched_object_keys, sync_buffer)
 
                 # Flush buffered synthetic ObjectChanges. This is where
                 # record_change_diff actually fires and writes to the default DB.
