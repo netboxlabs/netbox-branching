@@ -52,6 +52,7 @@ from netbox_branching.signals import *
 from netbox_branching.utilities import (
     BranchActionIndicator,
     ChangeSummary,
+    UniqueValueReleaser,
     activate_branch,
     get_branchable_object_types,
     get_tables_to_replicate,
@@ -718,6 +719,7 @@ class Branch(JobsMixin, PrimaryModel):
         try:
             before = model_class.objects.using(self.connection_name).get(pk=object_id)
             prechange_data = _serialize_for_sync(before)
+            prechange_data.update(change.released_values or {})
         except model_class.DoesNotExist:
             # Branch already removed the object; let apply() handle it via skip_missing
             change.apply(self, using=self.connection_name, logger=logger, skip_missing=True)
@@ -987,8 +989,10 @@ class Branch(JobsMixin, PrimaryModel):
                 # multiple main updates to the same object collapse to one entry.
                 sync_buffer = {}
 
-                # Apply each change from the main schema
-                for change in changes:
+                # Apply each change from the main schema, freeing unique values handed between objects per request
+                changes = list(changes)
+                releaser = UniqueValueReleaser(changes, per_request=True)
+                for index, change in enumerate(changes):
                     model_class = change.changed_object_type.model_class()
                     models.add(model_class)
                     if change.action == ObjectChangeActionChoices.ACTION_DELETE:
@@ -999,6 +1003,7 @@ class Branch(JobsMixin, PrimaryModel):
                         # A buffered synthetic UPDATE is invalidated by a later DELETE.
                         sync_buffer.pop((change.changed_object_type_id, change.changed_object_id), None)
                     else:
+                        releaser.release(index, change, self.connection_name, logger)
                         self._apply_sync_update(change, logger, touched_object_keys, sync_buffer)
 
                 # Flush buffered synthetic ObjectChanges. This is where

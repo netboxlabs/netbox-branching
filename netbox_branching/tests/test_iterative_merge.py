@@ -15,7 +15,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from circuits.models import Circuit, CircuitTermination, CircuitType, Provider
-from core.models import DataFile, DataSource
+from core.models import DataFile, DataSource, ObjectChange
 from dcim.choices import CableProfileChoices, DeviceFaceChoices, SubdeviceRoleChoices
 from dcim.models import (
     Cable,
@@ -1401,6 +1401,121 @@ class BaseMergeTests(CableTestMixin):
         self.assertEqual(device1.virtual_chassis_id, vc_id)
         self.assertEqual(device2.virtual_chassis_id, vc_id)
         self.assertEqual(vc.master_id, device1_id)
+
+    def test_merge_virtual_chassis_position_swap(self):
+        """
+        Members swapping positions the way the virtual chassis edit view does it: the positions are freed by an
+        unlogged queryset update, so the changelog holds only two UPDATEs, each colliding with the other member.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='Test VC')
+        device1 = Device.objects.create(
+            name='Member 1',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=1,
+        )
+        device2 = Device.objects.create(
+            name='Member 2',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=2,
+        )
+
+        branch = self._create_and_provision_branch()
+
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with activate_branch(branch), event_tracking(request):
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        def assert_logged_positions(device, pre, post):
+            # Main logs the original positions, not the NULL the replay freed them with
+            change = ObjectChange.objects.filter(changed_object_id=device.pk, request_id=request.id).latest('pk')
+            self.assertEqual(change.prechange_data['vc_position'], pre)
+            self.assertEqual(change.postchange_data['vc_position'], post)
+
+        branch.merge(user=self.user, commit=True)
+
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual(device1.vc_position, 2)
+        self.assertEqual(device2.vc_position, 1)
+        assert_logged_positions(device1, 1, 2)
+        assert_logged_positions(device2, 2, 1)
+
+        branch.revert(user=self.user, commit=True)
+
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual(device1.vc_position, 1)
+        self.assertEqual(device2.vc_position, 2)
+        assert_logged_positions(device1, 2, 1)
+        assert_logged_positions(device2, 1, 2)
+
+    def test_merge_rack_position_swap(self):
+        """
+        Devices swapping rack units through a spare one across requests. Each step is valid on its own, but squash
+        collapses them into a direct swap, so the released position (a Decimal) must still be logged.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        rack = Rack.objects.create(site=site, name='Test Rack', u_height=42)
+        device1, device2 = (
+            Device.objects.create(
+                name=f'Device {position}',
+                site=site,
+                rack=rack,
+                position=position,
+                face=DeviceFaceChoices.FACE_FRONT,
+                device_type=self.device_type,
+                role=self.device_role,
+            )
+            for position in (1, 2)
+        )
+
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            for device, position in ((device1, 10), (device2, 1), (device1, 2)):
+                request = RequestFactory().get(reverse('home'))
+                request.id = uuid.uuid4()
+                request.user = self.user
+                with event_tracking(request):
+                    device = Device.objects.get(pk=device.pk)
+                    device.snapshot()
+                    device.position = position
+                    device.full_clean()
+                    device.save()
+
+        def assert_positions(position1, position2):
+            device1.refresh_from_db()
+            device2.refresh_from_db()
+            self.assertEqual((device1.position, device2.position), (position1, position2))
+            # Main never logs the NULL the replay freed a position with
+            for device in (device1, device2):
+                change = ObjectChange.objects.filter(
+                    changed_object_type=ContentType.objects.get_for_model(Device), changed_object_id=device.pk
+                ).latest('pk')
+                self.assertIsNotNone(change.prechange_data['position'])
+                self.assertIsNotNone(change.postchange_data['position'])
+
+        branch.merge(user=self.user, commit=True)
+        assert_positions(2, 1)
+
+        branch.revert(user=self.user, commit=True)
+        assert_positions(1, 2)
 
     # -------------------------------------------------------------------------
     # Cable replay scenarios. Refs: #150, #469, #687
