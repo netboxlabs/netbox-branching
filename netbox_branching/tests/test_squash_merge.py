@@ -33,11 +33,6 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
         """Squash still undoes the MAC assignment while the interface designating it as primary exists. Refs: #739"""
         super().test_revert_primary_mac_assignment()
 
-    @unittest.expectedFailure
-    def test_merge_and_revert_delete_virtual_chassis(self):
-        """Squash folds the master release into the VC's DELETE, so members are detached while it is still master."""
-        super().test_merge_and_revert_delete_virtual_chassis()
-
     def test_merge_delete_then_create_same_slug(self):
         """
         Test delete object, then create object with same unique constraint value (slug) with merge and revert.

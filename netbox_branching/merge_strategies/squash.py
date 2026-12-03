@@ -9,7 +9,7 @@ from enum import StrEnum
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.core import serializers
-from django.core.exceptions import ValidationError
+from django.core.exceptions import FieldDoesNotExist, ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 
 from netbox.context_managers import event_tracking
@@ -50,6 +50,8 @@ class CollapsedChange:
         self.last_change = None  # The most recent ObjectChange (for metadata)
         self.synthetic = False  # True for UPDATEs injected by cycle breaking
         self.touched_fields = set()  # Fields altered by any individual UPDATE, even if net unchanged
+        self.field_changes = {}  # Field -> the last UPDATE that altered it
+        self.released_fields = {}  # Fields an UPDATE cleared before the DELETE -> that UPDATE
 
         # Dependencies for ordering
         self.depends_on = set()  # Set of keys this change depends on
@@ -93,7 +95,9 @@ class CollapsedChange:
     def _add_change_update(self, change, logger):
         """Handle UPDATE action."""
         pre, post = change.prechange_data or {}, change.postchange_data or {}
-        self.touched_fields.update(k for k in pre.keys() | post.keys() if pre.get(k) != post.get(k))
+        changed = {k for k in pre.keys() | post.keys() if pre.get(k) != post.get(k)}
+        self.touched_fields.update(changed)
+        self.field_changes.update(dict.fromkeys(changed, change))
         if self.final_action is None:
             self.final_action = ActionType.UPDATE
             self._set_initial_data(change)
@@ -116,7 +120,12 @@ class CollapsedChange:
             self.prechange_data = {}
             self.postchange_data = {}
         elif self.final_action == ActionType.UPDATE:
-            # UPDATE + DELETE = DELETE
+            # UPDATE + DELETE = DELETE, remembering references the UPDATEs released first
+            self.released_fields = {
+                field: self.field_changes[field]
+                for field, value in self.prechange_data.items()
+                if value is not None and field in self.field_changes and self.postchange_data.get(field, value) is None
+            }
             self.final_action = ActionType.DELETE
             self.postchange_data = change.postchange_data
         else:
@@ -576,7 +585,7 @@ class SquashMergeStrategy(MergeStrategy):
         return None
 
     @staticmethod
-    def _defer_fk(collapsed_changes, collapsed, field_name):
+    def _defer_fk(collapsed_changes, collapsed, field_name, last_change=None):
         """
         Break a cycle at ``collapsed``'s nullable FK ``field_name`` by removing the reference
         from the operation itself and pairing it with a synthetic UPDATE that carries the
@@ -615,7 +624,7 @@ class SquashMergeStrategy(MergeStrategy):
         update_collapsed.change_count = 1  # Synthetic update from split
         update_collapsed.final_action = ActionType.UPDATE
         update_collapsed.synthetic = True
-        update_collapsed.last_change = collapsed.last_change
+        update_collapsed.last_change = last_change or collapsed.last_change
 
         # The manual dependency edges below survive _build_fk_dependency_graph, which runs
         # afterwards and only adds to these sets. They are required in the DELETE direction
@@ -638,6 +647,24 @@ class SquashMergeStrategy(MergeStrategy):
             collapsed.depended_by.add(update_key)
 
         collapsed_changes[update_key] = update_collapsed
+
+    @staticmethod
+    def _split_released_fks(collapsed_changes, logger):
+        """
+        Replay a nullable FK that the branch cleared before deleting its object as a synthetic UPDATE timed at the
+        clearing change, so objects that relied on the reference being released are updated after it.
+        """
+        for collapsed in list(collapsed_changes.values()):
+            if collapsed.final_action != ActionType.DELETE:
+                continue
+            for field_name, change in collapsed.released_fields.items():
+                try:
+                    field = collapsed.model_class._meta.get_field(field_name)
+                except FieldDoesNotExist:
+                    continue
+                if isinstance(field, models.ForeignKey) and field.null:
+                    logger.debug(f'  Replaying release of {collapsed}.{field_name} before its DELETE')
+                    SquashMergeStrategy._defer_fk(collapsed_changes, collapsed, field_name, last_change=change)
 
     @staticmethod
     def _break_dependency_cycles(collapsed_changes, logger):
@@ -895,6 +922,8 @@ class SquashMergeStrategy(MergeStrategy):
 
         if not to_process:
             return []
+
+        SquashMergeStrategy._split_released_fks(to_process, logger)
 
         # Preemptively detect and break FK dependency cycles of any length.
         # This may add new UPDATE operations to to_process.

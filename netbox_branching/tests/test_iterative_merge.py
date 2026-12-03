@@ -2245,10 +2245,17 @@ class BaseMergeTests(CableTestMixin):
         term_a, term_z = (
             CircuitTermination.objects.create(circuit=circuit, termination=site, term_side=side) for side in 'AZ'
         )
+        circuit.refresh_from_db()
+        self.assertEqual(circuit.termination_a_id, term_a.pk)
         branch = self._create_and_provision_branch()
 
         with activate_branch(branch), event_tracking(self._make_request()):
             CircuitTermination.objects.get(pk=term_a.pk).delete()
+
+        # The circuit's release of its A termination must be logged before the termination's delete
+        release = self._assert_object_changes(branch, Circuit, circuit.pk, 1, ['update']).get()
+        delete = self._assert_object_changes(branch, CircuitTermination, term_a.pk, 1, ['delete']).get()
+        self.assertLess(release.time, delete.time)
 
         branch.merge(user=self.user, commit=True)
 
