@@ -16,6 +16,7 @@ from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
 from ..signals import squash_dependency_graph_built
+from ..utilities import UniqueValueReleaser
 from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
@@ -242,7 +243,10 @@ class SquashMergeStrategy(MergeStrategy):
         # Apply collapsed changes in order
         logger.info(f'Applying {len(ordered_changes)} collapsed changes...')
         applied_pks_by_model = {}
-        for i, collapsed in enumerate(ordered_changes, 1):
+        # Collapsing spans requests, so unique values handed between objects are freed across the whole merge
+        dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
+        releaser = UniqueValueReleaser(dummy_changes)
+        for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
 
@@ -254,12 +258,11 @@ class SquashMergeStrategy(MergeStrategy):
                 f'(from {collapsed.change_count} original changes)'
             )
 
+            releaser.release(i - 1, dummy_change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = last_change.request_id
                 request.user = user
 
-                # Create a dummy ObjectChange from the collapsed change and apply it
-                dummy_change = collapsed.generate_object_change()
                 try:
                     # A synthetic UPDATE only exists to sequence a real change; if main has
                     # already lost the object, skip it rather than fail the merge — the paired
@@ -303,7 +306,9 @@ class SquashMergeStrategy(MergeStrategy):
         # Undo collapsed changes in dependency order
         logger.info(f'Undoing {len(ordered_changes)} collapsed changes in dependency order...')
         restored_pks_by_model = {}
-        for i, collapsed in enumerate(ordered_changes, 1):
+        dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
+        releaser = UniqueValueReleaser(dummy_changes, reverse=True)
+        for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
 
@@ -314,12 +319,10 @@ class SquashMergeStrategy(MergeStrategy):
                 f'{model_class._meta.verbose_name} (ID: {collapsed.key[1]})'
             )
 
+            releaser.release(i - 1, dummy_change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = last_change.request_id
                 request.user = user
-
-                # Create a dummy ObjectChange from the collapsed change and undo it
-                dummy_change = collapsed.generate_object_change()
                 dummy_change.undo(branch, using=DEFAULT_DB_ALIAS, logger=logger)
 
             # Undoing a delete restores the object as an applied create does; undoing an update can re-terminate
