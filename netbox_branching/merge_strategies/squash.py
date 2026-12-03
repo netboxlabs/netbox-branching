@@ -576,7 +576,7 @@ class SquashMergeStrategy(MergeStrategy):
         return None
 
     @staticmethod
-    def _defer_fk(collapsed_changes, collapsed, field_name):
+    def _defer_fk(collapsed_changes, collapsed, field_name, after=None):
         """
         Break a cycle at ``collapsed``'s nullable FK ``field_name`` by removing the reference
         from the operation itself and pairing it with a synthetic UPDATE that carries the
@@ -596,6 +596,8 @@ class SquashMergeStrategy(MergeStrategy):
         FKs on the same object safe: a later deferral NULLs another field in this snapshot,
         but because that field is unchanged between this UPDATE's pre/post it is excluded
         from the diff and therefore never clobbers the value restored by its own UPDATE.
+
+        ``after`` is an extra key the synthetic UPDATE must follow (the referenced object's own UPDATE).
         """
         is_delete = collapsed.final_action == ActionType.DELETE
         data = collapsed.prechange_data if is_delete else collapsed.postchange_data
@@ -636,6 +638,9 @@ class SquashMergeStrategy(MergeStrategy):
             update_collapsed.postchange_data = original
             update_collapsed.depends_on.add(collapsed.key)
             collapsed.depended_by.add(update_key)
+            if after is not None:
+                update_collapsed.depends_on.add(after)
+                collapsed_changes[after].depended_by.add(update_key)
 
         collapsed_changes[update_key] = update_collapsed
 
@@ -654,6 +659,8 @@ class SquashMergeStrategy(MergeStrategy):
         specialisation of this routine. The three-node primary-IP loop
         (Device → IPAddress → Interface → Device) is broken at ``Device.primary_ip4``, and
         the Interface ↔ MACAddress delete loop at ``Interface.primary_mac_address`` (#668).
+        UPDATEs join the CREATE pass, so a created Interface whose primary MAC already existed is broken at
+        ``Interface.primary_mac_address`` too, with the deferred UPDATE following the MAC's own UPDATE.
 
         Cycles containing no deferrable (nullable concrete FK) edge are left in place for
         the topological sort to report, as before.
@@ -667,7 +674,9 @@ class SquashMergeStrategy(MergeStrategy):
         Run the cycle-breaking loop over the ``action`` (CREATE or DELETE) nodes of
         ``collapsed_changes``. See ``_break_dependency_cycles``.
         """
-        nodes = {key: c for key, c in collapsed_changes.items() if c.final_action == action}
+        # UPDATEs join the CREATE pass: one pointing back at a CREATE that references it closes a cycle too
+        actions = (ActionType.CREATE, ActionType.UPDATE) if action == ActionType.CREATE else (action,)
+        nodes = {key: c for key, c in collapsed_changes.items() if c.final_action in actions}
         # A CREATE's references live in the state it produces, a DELETE's in the state it removes.
         data_attr = 'prechange_data' if action == ActionType.DELETE else 'postchange_data'
 
@@ -689,6 +698,8 @@ class SquashMergeStrategy(MergeStrategy):
                 for field_name, target_key, breakable in refs:
                     if (key, target_key) in ignored_edges:
                         continue
+                    if collapsed.final_action == nodes[target_key].final_action == ActionType.UPDATE:
+                        continue
                     if target_key not in seen_targets:
                         seen_targets.add(target_key)
                         adjacency[key].append(target_key)
@@ -702,6 +713,8 @@ class SquashMergeStrategy(MergeStrategy):
             broke = False
             for i, src in enumerate(cycle):
                 dst = cycle[(i + 1) % len(cycle)]
+                if nodes[src].final_action != action:
+                    continue  # Only the CREATE (or DELETE) itself can be deferred
                 for field_name, breakable in edge_fields.get((src, dst), ()):
                     if breakable and (src, field_name) not in broken_fields:
                         logger.info(
@@ -709,7 +722,8 @@ class SquashMergeStrategy(MergeStrategy):
                             f'{nodes[src].model_class.__name__}:{src[1]}.{field_name} -> '
                             f'{nodes[dst].model_class.__name__}:{dst[1]} (cycle length {len(cycle)})'
                         )
-                        SquashMergeStrategy._defer_fk(collapsed_changes, nodes[src], field_name)
+                        after = dst if nodes[dst].final_action == ActionType.UPDATE else None
+                        SquashMergeStrategy._defer_fk(collapsed_changes, nodes[src], field_name, after)
                         broken_fields.add((src, field_name))
                         broke = True
                         break
@@ -735,6 +749,8 @@ class SquashMergeStrategy(MergeStrategy):
                 # excluded when building the graph), so cycle[1] is always a valid edge.
                 src, dst = cycle[0], cycle[1]
                 ignored_edges.add((src, dst))
+                if any(nodes[key].final_action != action for key in cycle):
+                    continue  # Edges into an UPDATE never reach the topological sort, so this cycle is harmless
                 logger.warning(
                     f'  Unbreakable {action} dependency cycle (length {len(cycle)}) involving '
                     f'{nodes[src].model_class.__name__}:{src[1]}; no nullable FK to defer. '

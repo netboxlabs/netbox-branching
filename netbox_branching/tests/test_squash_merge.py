@@ -2,7 +2,6 @@
 Tests for Branch merge functionality with ObjectChange collapsing using squash merge strategy.
 """
 
-import unittest
 import uuid
 
 from django.contrib.auth import get_user_model
@@ -27,11 +26,6 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge with ObjectChange collapsing and ordering using squash strategy."""
 
     MERGE_STRATEGY = BranchMergeStrategyChoices.SQUASH
-
-    @unittest.expectedFailure
-    def test_revert_primary_mac_assignment(self):
-        """Squash still undoes the MAC assignment while the interface designating it as primary exists. Refs: #739"""
-        super().test_revert_primary_mac_assignment()
 
     def test_merge_delete_then_create_same_slug(self):
         """
@@ -371,6 +365,47 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
         self.assertFalse(Device.objects.filter(id=device_id).exists())
         self.assertFalse(Interface.objects.filter(id=iface_id).exists())
         self.assertFalse(IPAddress.objects.filter(id=ip_id).exists())
+
+    def test_merge_and_revert_device_primary_ip_existing_in_main(self):
+        """
+        A new Device whose primary_ip4 is an IP from main, reassigned to the device's new interface, forms a
+        cycle through an UPDATE:
+
+            Device    (CREATE) --primary_ip4 (nullable FK)--> IPAddress
+            IPAddress (UPDATE) --assigned_object (GFK)------> Interface
+            Interface (CREATE) --device (FK)----------------> Device
+
+        Device.primary_ip4 is deferred until after the IP's UPDATE, so revert clears it before unassigning the IP.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        ip = IPAddress.objects.create(address='10.0.0.1/24')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            device = Device.objects.create(
+                name='Test Device', site=site, device_type=self.device_type, role=self.device_role
+            )
+            iface = Interface.objects.create(device=device, name='eth0', type='virtual')
+            branch_ip = IPAddress.objects.get(pk=ip.pk)
+            branch_ip.snapshot()
+            branch_ip.assigned_object = iface
+            branch_ip.save()
+            device.snapshot()
+            device.primary_ip4 = branch_ip
+            device.save()
+
+        branch.merge(user=self.user, commit=True)
+
+        ip.refresh_from_db()
+        self.assertEqual(Device.objects.get(pk=device.pk).primary_ip4_id, ip.pk)
+        self.assertEqual(ip.assigned_object_id, iface.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        ip.refresh_from_db()
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+        self.assertFalse(Interface.objects.filter(pk=iface.pk).exists())
+        self.assertIsNone(ip.assigned_object_id)
 
     def test_merge_device_dual_primary_ip4_and_ip6(self):
         """
