@@ -698,7 +698,11 @@ class SquashMergeStrategy(MergeStrategy):
                 for field_name, target_key, breakable in refs:
                     if (key, target_key) in ignored_edges:
                         continue
-                    if collapsed.final_action == nodes[target_key].final_action == ActionType.UPDATE:
+                    target_action = nodes[target_key].final_action
+                    if collapsed.final_action == target_action == ActionType.UPDATE:
+                        continue
+                    # Only a deferrable edge into an UPDATE can be broken; any other would just be a false cycle
+                    if target_action == ActionType.UPDATE and not breakable:
                         continue
                     if target_key not in seen_targets:
                         seen_targets.add(target_key)
@@ -709,12 +713,15 @@ class SquashMergeStrategy(MergeStrategy):
             if cycle is None:
                 return
 
-            # Find a deferrable edge along the cycle and break it there.
+            # Find a deferrable edge along the cycle and break it there; a cycle through an UPDATE only at its way in.
             broke = False
+            via_update = any(nodes[key].final_action != action for key in cycle)
             for i, src in enumerate(cycle):
                 dst = cycle[(i + 1) % len(cycle)]
                 if nodes[src].final_action != action:
                     continue  # Only the CREATE (or DELETE) itself can be deferred
+                if via_update and nodes[dst].final_action == action:
+                    continue
                 for field_name, breakable in edge_fields.get((src, dst), ()):
                     if breakable and (src, field_name) not in broken_fields:
                         logger.info(
