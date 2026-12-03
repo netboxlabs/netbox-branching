@@ -743,14 +743,22 @@ class SquashMergeStrategy(MergeStrategy):
                 # more would hide additional cycles that share those edges, which is the
                 # opposite of what we want here. A shared edge could in theory belong to an
                 # otherwise-breakable cycle we then miss, but that cannot rescue the merge —
-                # this unbreakable cycle already blocks the topological sort.
+                # a pure CREATE/DELETE unbreakable cycle already blocks the topological sort.
                 #
+                # A cycle through an UPDATE never reaches the topological sort, so it is harmless: drop an edge
+                # touching the UPDATE, which can't belong to (and so never hides) a CREATE-only cycle.
+                edges = [(key, cycle[(i + 1) % len(cycle)]) for i, key in enumerate(cycle)]
+                update_edge = next(
+                    (e for e in edges if nodes[e[0]].final_action != action or nodes[e[1]].final_action != action),
+                    None,
+                )
+                if update_edge is not None:
+                    ignored_edges.add(update_edge)
+                    continue
                 # A cycle always spans at least two distinct nodes (self-references are
                 # excluded when building the graph), so cycle[1] is always a valid edge.
                 src, dst = cycle[0], cycle[1]
                 ignored_edges.add((src, dst))
-                if any(nodes[key].final_action != action for key in cycle):
-                    continue  # Edges into an UPDATE never reach the topological sort, so this cycle is harmless
                 logger.warning(
                     f'  Unbreakable {action} dependency cycle (length {len(cycle)}) involving '
                     f'{nodes[src].model_class.__name__}:{src[1]}; no nullable FK to defer. '
