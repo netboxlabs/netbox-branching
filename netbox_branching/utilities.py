@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager, nullcontext
@@ -9,6 +10,7 @@ from asgiref.local import Local
 from django.apps import apps
 from django.contrib import messages
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, connections
 from django.db.models import ForeignKey, ManyToManyField, UniqueConstraint
 from django.urls import reverse
@@ -683,6 +685,7 @@ class UniqueValueReleaser:
 
     def _keep_original(self, model, pk, field_name, original, index):
         # The holder's next change snapshots the NULLed row, so hand it the released value to log as prechange
+        original = json.loads(json.dumps(original, cls=DjangoJSONEncoder))  # as the change log serializes it
         for change in self.changes[index + 1 :]:
             if change.changed_object_type.model_class() is model and change.changed_object_id == pk:
                 if change.released_values is None:

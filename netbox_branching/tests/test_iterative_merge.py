@@ -1462,6 +1462,58 @@ class BaseMergeTests(CableTestMixin):
         assert_logged_positions(device1, 2, 1)
         assert_logged_positions(device2, 1, 2)
 
+    def test_merge_rack_position_swap(self):
+        """
+        Devices swapping rack units through a spare one across requests. Each step is valid on its own, but squash
+        collapses them into a direct swap, so the released position (a Decimal) must still be logged.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        rack = Rack.objects.create(site=site, name='Test Rack', u_height=42)
+        device1, device2 = (
+            Device.objects.create(
+                name=f'Device {position}',
+                site=site,
+                rack=rack,
+                position=position,
+                face=DeviceFaceChoices.FACE_FRONT,
+                device_type=self.device_type,
+                role=self.device_role,
+            )
+            for position in (1, 2)
+        )
+
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            for device, position in ((device1, 10), (device2, 1), (device1, 2)):
+                request = RequestFactory().get(reverse('home'))
+                request.id = uuid.uuid4()
+                request.user = self.user
+                with event_tracking(request):
+                    device = Device.objects.get(pk=device.pk)
+                    device.snapshot()
+                    device.position = position
+                    device.full_clean()
+                    device.save()
+
+        def assert_positions(position1, position2):
+            device1.refresh_from_db()
+            device2.refresh_from_db()
+            self.assertEqual((device1.position, device2.position), (position1, position2))
+            # Main never logs the NULL the replay freed a position with
+            for device in (device1, device2):
+                change = ObjectChange.objects.filter(
+                    changed_object_type=ContentType.objects.get_for_model(Device), changed_object_id=device.pk
+                ).latest('pk')
+                self.assertIsNotNone(change.prechange_data['position'])
+                self.assertIsNotNone(change.postchange_data['position'])
+
+        branch.merge(user=self.user, commit=True)
+        assert_positions(2, 1)
+
+        branch.revert(user=self.user, commit=True)
+        assert_positions(1, 2)
+
     # -------------------------------------------------------------------------
     # Cable replay scenarios. Refs: #150, #469, #687
     # -------------------------------------------------------------------------
