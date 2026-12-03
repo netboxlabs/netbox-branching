@@ -2159,7 +2159,6 @@ class BaseMergeTests(CableTestMixin):
     def test_merge_primary_mac_assignment(self):
         self._merge_primary_mac_assignment()
 
-    @unittest.expectedFailure
     def test_revert_primary_mac_assignment(self):
         """
         Undo unassigns the MAC address while the interface which designates it as primary still exists, which
@@ -2254,11 +2253,6 @@ class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge using iterative merge strategy."""
 
     MERGE_STRATEGY = BranchMergeStrategyChoices.ITERATIVE
-
-    @unittest.expectedFailure
-    def test_revert_cable_delete(self):
-        """Reverse-chronological undo restores each interface's cable FK before the cable itself. Refs: #693"""
-        super().test_revert_cable_delete()
 
 
 class DiffForMergeTests(SimpleTestCase):
