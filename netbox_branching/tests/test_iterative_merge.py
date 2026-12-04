@@ -2174,6 +2174,36 @@ class BaseMergeTests(CableTestMixin):
         self.assertIsNone(mac.assigned_object_id)
         self.assertEqual(mac.description, 'Edited in main')
 
+    def test_merge_and_revert_new_virtual_chassis_master(self):
+        """Merge and revert a branch which adds a new device to an existing virtual chassis as its master."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                device = Device.objects.create(
+                    name='Device',
+                    site=site,
+                    device_type=self.device_type,
+                    role=self.device_role,
+                    virtual_chassis=VirtualChassis.objects.get(pk=vc.pk),
+                    vc_position=1,
+                )
+            self._edit(vc, master=device)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, device.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
     def test_merge_and_revert_config_template_sync(self):
         """Merge and revert a branch which syncs a config template from its data file."""
         source = DataSource.objects.create(name='Data Source', type='local', source_url='file:///tmp/')
