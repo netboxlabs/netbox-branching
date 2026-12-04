@@ -14,6 +14,7 @@ from dcim.models import Device, Interface, Location, MACAddress, Region, Site, V
 from ipam.models import IPAddress
 from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchMergeStrategyChoices, BranchStatusChoices
+from netbox_branching.models import ObjectChange
 from netbox_branching.tests.utils import FastTeardownTransactionTestCase
 from netbox_branching.utilities import activate_branch
 
@@ -406,6 +407,89 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
         self.assertFalse(Device.objects.filter(pk=device.pk).exists())
         self.assertFalse(Interface.objects.filter(pk=iface.pk).exists())
         self.assertIsNone(ip.assigned_object_id)
+
+    def test_merge_and_revert_new_virtual_chassis_master_update_without_snapshot(self):
+        """
+        A later UPDATE of the new master logged without a pre-change snapshot doesn't date its virtual_chassis
+        to that change, so the reference set on CREATE is not deferred past the chassis' own UPDATE.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                device = Device.objects.create(
+                    name='Device',
+                    site=site,
+                    device_type=self.device_type,
+                    role=self.device_role,
+                    virtual_chassis=VirtualChassis.objects.get(pk=vc.pk),
+                    vc_position=1,
+                )
+            self._edit(vc, master=device)
+            self._edit(device, comments='Edited')
+            # Simulate a change logged without a pre-change snapshot
+            updated = ObjectChange.objects.using(branch.connection_name).filter(
+                action='update', changed_object_type=ContentType.objects.get_for_model(Device)
+            ).update(prechange_data=None)
+            self.assertEqual(updated, 1)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, device.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
+    def test_merge_and_revert_virtual_chassis_master_primary_ip_on_later_member(self):
+        """
+        A member which joins an existing virtual chassis after its master was designated stays a member on CREATE:
+        the master's primary IP, on that member's interface, was set later still and is only valid given it.
+
+            Member    (CREATE) --virtual_chassis (nullable FK)--> VirtualChassis
+            VirtualChassis (UPDATE) --master (nullable FK)------> Master
+            Master    (CREATE) --primary_ip4 (nullable FK)------> IPAddress
+            IPAddress (CREATE) --assigned_object (GFK)----------> Interface
+            Interface (CREATE) --device (FK)--------------------> Member
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            branch_vc = VirtualChassis.objects.get(pk=vc.pk)
+            with event_tracking(self._make_request()):
+                master, member = (
+                    Device.objects.create(name=name, site=site, device_type=self.device_type, role=self.device_role)
+                    for name in ('Master', 'Member')
+                )
+            self._edit(master, virtual_chassis=branch_vc, vc_position=1)
+            self._edit(vc, master=master)
+            self._edit(member, virtual_chassis=branch_vc, vc_position=2)
+            with event_tracking(self._make_request()):
+                iface = Interface.objects.create(device=member, name='eth0', type='virtual')
+                ip = IPAddress.objects.create(address='10.0.0.1/24', assigned_object=iface)
+            self._edit(master, primary_ip4=ip)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, master.pk)
+        self.assertEqual(Device.objects.get(pk=master.pk).primary_ip4_id, ip.pk)
+        self.assertEqual(Device.objects.get(pk=member.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk__in=(master.pk, member.pk)).exists())
+        self.assertFalse(IPAddress.objects.filter(pk=ip.pk).exists())
 
     def test_merge_device_dual_primary_ip4_and_ip6(self):
         """
