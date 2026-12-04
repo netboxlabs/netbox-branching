@@ -16,6 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from circuits.models import Circuit, CircuitTermination, CircuitType, Provider
 from core.models import DataFile, DataSource, ObjectChange
 from dcim.choices import CableProfileChoices, DeviceFaceChoices, SubdeviceRoleChoices
 from dcim.models import (
@@ -42,12 +43,14 @@ from dcim.models import (
 )
 from extras.choices import CustomFieldTypeChoices
 from extras.models import ConfigTemplate, CustomField, Tag
+from ipam.models import IPAddress
 from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchMergeStrategyChoices, BranchStatusChoices
 from netbox_branching.error_report import build_error_report, get_entry_message, get_merge_recommendations
 from netbox_branching.models import Branch, ChangeDiff
 from netbox_branching.tests.utils import CableTestMixin, FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import DELETED, _deep_merge_dict, _strip_deleted, activate_branch, diff_for_merge
+from users.models import Owner, OwnerGroup
 from utilities.exceptions import AbortTransaction
 from wireless.models import WirelessLink
 
@@ -2444,6 +2447,249 @@ class BaseMergeTests(CableTestMixin):
         self.assertFalse(Interface.objects.filter(pk=interface.pk).exists())
         self.assertIsNone(mac.assigned_object_id)
         self.assertEqual(mac.description, 'Edited in main')
+
+    #
+    # Deleting an object which other objects reference makes NetBox release those references first, recording each
+    # release ahead of the deletion so a revert restores the object before re-pointing the references at it.
+    #
+
+    def test_merge_and_revert_delete_primary_and_oob_ip(self):
+        """Merge and revert a branch which deletes a device's primary and out-of-band IP addresses."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        device = Device.objects.create(name='Device', site=site, device_type=self.device_type, role=self.device_role)
+        interface = Interface.objects.create(device=device, name='eth0', type='1000base-t')
+        primary_ip = IPAddress.objects.create(address='10.0.0.1/24', assigned_object=interface)
+        oob_ip = IPAddress.objects.create(address='10.0.1.1/24', assigned_object=interface)
+        self._edit(device, primary_ip4=primary_ip, oob_ip=oob_ip)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            IPAddress.objects.get(pk=primary_ip.pk).delete()
+            IPAddress.objects.get(pk=oob_ip.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        device.refresh_from_db()
+        self.assertFalse(IPAddress.objects.filter(pk__in=(primary_ip.pk, oob_ip.pk)).exists())
+        self.assertIsNone(device.primary_ip4_id)
+        self.assertIsNone(device.oob_ip_id)
+
+        branch.revert(user=self.user, commit=True)
+
+        device.refresh_from_db()
+        for ip in (primary_ip, oob_ip):
+            ip.refresh_from_db()
+            self.assertEqual(ip.assigned_object, interface)
+        self.assertEqual(device.primary_ip4_id, primary_ip.pk)
+        self.assertEqual(device.oob_ip_id, oob_ip.pk)
+
+    def test_merge_and_revert_delete_primary_mac(self):
+        """Merge and revert a branch which deletes an interface's primary MAC address."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        device = Device.objects.create(name='Device', site=site, device_type=self.device_type, role=self.device_role)
+        interface = Interface.objects.create(device=device, name='eth0', type='1000base-t')
+        mac = MACAddress.objects.create(mac_address='00:11:22:33:44:55', assigned_object=interface)
+        self._edit(interface, primary_mac_address=mac)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            MACAddress.objects.get(pk=mac.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        interface.refresh_from_db()
+        self.assertFalse(MACAddress.objects.filter(pk=mac.pk).exists())
+        self.assertIsNone(interface.primary_mac_address_id)
+
+        branch.revert(user=self.user, commit=True)
+
+        mac.refresh_from_db()
+        interface.refresh_from_db()
+        self.assertEqual(mac.assigned_object, interface)
+        self.assertEqual(interface.primary_mac_address_id, mac.pk)
+
+    def test_merge_and_revert_delete_circuit_termination(self):
+        """Merge and revert a branch which deletes the A-side termination of a circuit."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        provider = Provider.objects.create(name='Provider', slug='provider')
+        circuit_type = CircuitType.objects.create(name='Circuit Type', slug='circuit-type')
+        circuit = Circuit.objects.create(cid='CID-1', provider=provider, type=circuit_type)
+        term_a, term_z = (
+            CircuitTermination.objects.create(circuit=circuit, termination=site, term_side=side) for side in 'AZ'
+        )
+        circuit.refresh_from_db()
+        self.assertEqual(circuit.termination_a_id, term_a.pk)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            CircuitTermination.objects.get(pk=term_a.pk).delete()
+
+        # The circuit's release of its A termination must be logged before the termination's delete
+        release = self._assert_object_changes(branch, Circuit, circuit.pk, 1, ['update']).get()
+        delete = self._assert_object_changes(branch, CircuitTermination, term_a.pk, 1, ['delete']).get()
+        self.assertLess(release.time, delete.time)
+
+        branch.merge(user=self.user, commit=True)
+
+        circuit.refresh_from_db()
+        self.assertFalse(CircuitTermination.objects.filter(pk=term_a.pk).exists())
+        self.assertIsNone(circuit.termination_a_id)
+        self.assertEqual(circuit.termination_z_id, term_z.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        circuit.refresh_from_db()
+        term_a.refresh_from_db()
+        self.assertEqual(term_a.circuit_id, circuit.pk)
+        self.assertEqual(term_a.term_side, 'A')
+        self.assertEqual(circuit.termination_a_id, term_a.pk)
+        self.assertEqual(circuit.termination_z_id, term_z.pk)
+
+    def test_merge_and_revert_delete_virtual_chassis(self):
+        """Merge and revert a branch which deletes a virtual chassis that has a master and another member."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='Test VC')
+        master, member = (
+            Device.objects.create(
+                name=f'VC Device {position}',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=position,
+            )
+            for position in (1, 2)
+        )
+        self._edit(vc, master=master)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            VirtualChassis.objects.get(pk=vc.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(VirtualChassis.objects.filter(pk=vc.pk).exists())
+        for device in (master, member):
+            device.refresh_from_db()
+            self.assertIsNone(device.virtual_chassis_id)
+            self.assertIsNone(device.vc_position)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, master.pk)
+        for device, position in ((master, 1), (member, 2)):
+            device.refresh_from_db()
+            self.assertEqual(device.virtual_chassis_id, vc.pk)
+            self.assertEqual(device.vc_position, position)
+
+    def test_merge_and_revert_release_master_then_owner_then_delete_virtual_chassis(self):
+        """
+        Merge and revert a branch which clears a virtual chassis's master, removes that device from it, clears the
+        chassis's owner and then deletes it, so the last reference released comes after the device leaves.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        owner = Owner.objects.create(name='Owner', group=OwnerGroup.objects.create(name='Owner Group'))
+        vc = VirtualChassis.objects.create(name='Test VC', owner=owner)
+        master, member = (
+            Device.objects.create(
+                name=f'VC Device {position}',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=position,
+            )
+            for position in (1, 2)
+        )
+        self._edit(vc, master=master)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(vc, master=None)
+            self._edit(master, virtual_chassis=None, vc_position=None)
+            self._edit(vc, owner=None)
+            with event_tracking(self._make_request()):
+                VirtualChassis.objects.get(pk=vc.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(VirtualChassis.objects.filter(pk=vc.pk).exists())
+        for device in (master, member):
+            device.refresh_from_db()
+            self.assertIsNone(device.virtual_chassis_id)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, master.pk)
+        self.assertEqual(vc.owner_id, owner.pk)
+        for device, position in ((master, 1), (member, 2)):
+            device.refresh_from_db()
+            self.assertEqual(device.virtual_chassis_id, vc.pk)
+            self.assertEqual(device.vc_position, position)
+
+    def test_merge_and_revert_unrack_then_delete_device(self):
+        """Merge and revert a branch which unracks a device, clearing its position and face, and then deletes it."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        rack = Rack.objects.create(name='Test Rack', site=site)
+        device = Device.objects.create(
+            name='Test Device',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            rack=rack,
+            position=10,
+            face=DeviceFaceChoices.FACE_FRONT,
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(device, position=None, face='')
+            self._edit(device, rack=None)
+            with event_tracking(self._make_request()):
+                Device.objects.get(pk=device.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
+        branch.revert(user=self.user, commit=True)
+
+        device.refresh_from_db()
+        self.assertEqual(device.rack_id, rack.pk)
+        self.assertEqual(device.position, 10)
+        self.assertEqual(device.face, DeviceFaceChoices.FACE_FRONT)
+
+    def test_merge_and_revert_delete_cable_then_device(self):
+        """Merge and revert a branch which deletes a cable and then one of the devices it connected."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        devices = [
+            Device.objects.create(name=name, site=site, device_type=self.device_type, role=self.device_role)
+            for name in ('Device A', 'Device B')
+        ]
+        interfaces = [Interface.objects.create(device=device, name='eth0', type='1000base-t') for device in devices]
+        cable = Cable(a_terminations=[interfaces[0]], b_terminations=[interfaces[1]])
+        cable.save()
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                Cable.objects.get(pk=cable.pk).delete()
+            with event_tracking(self._make_request()):
+                Device.objects.get(pk=devices[0].pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(Cable.objects.filter(pk=cable.pk).exists())
+        self.assertFalse(Device.objects.filter(pk=devices[0].pk).exists())
+
+        branch.revert(user=self.user, commit=True)
+
+        self.assertTrue(Cable.objects.filter(pk=cable.pk).exists())
+        for interface in interfaces:
+            interface.refresh_from_db()
+            self.assertEqual(interface.cable_id, cable.pk)
 
     def test_merge_and_revert_config_template_sync(self):
         """Merge and revert a branch which syncs a config template from its data file."""
