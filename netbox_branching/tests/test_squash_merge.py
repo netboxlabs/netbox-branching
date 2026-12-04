@@ -430,9 +430,11 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
             self._edit(vc, master=device)
             self._edit(device, comments='Edited')
             # Simulate a change logged without a pre-change snapshot
-            updated = ObjectChange.objects.using(branch.connection_name).filter(
-                action='update', changed_object_type=ContentType.objects.get_for_model(Device)
-            ).update(prechange_data=None)
+            updated = (
+                ObjectChange.objects.using(branch.connection_name)
+                .filter(action='update', changed_object_type=ContentType.objects.get_for_model(Device))
+                .update(prechange_data=None)
+            )
             self.assertEqual(updated, 1)
 
         branch.merge(user=self.user, commit=True)
