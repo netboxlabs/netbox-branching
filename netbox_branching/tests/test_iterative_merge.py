@@ -48,6 +48,7 @@ from netbox_branching.error_report import build_error_report, get_entry_message,
 from netbox_branching.models import Branch, ChangeDiff
 from netbox_branching.tests.utils import CableTestMixin, FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import DELETED, _deep_merge_dict, _strip_deleted, activate_branch, diff_for_merge
+from users.models import Owner, OwnerGroup
 from utilities.exceptions import AbortTransaction
 from wireless.models import WirelessLink
 
@@ -2421,6 +2422,52 @@ class BaseMergeTests(CableTestMixin):
 
         vc.refresh_from_db()
         self.assertEqual(vc.master_id, master.pk)
+        for device, position in ((master, 1), (member, 2)):
+            device.refresh_from_db()
+            self.assertEqual(device.virtual_chassis_id, vc.pk)
+            self.assertEqual(device.vc_position, position)
+
+    def test_merge_and_revert_release_master_then_owner_then_delete_virtual_chassis(self):
+        """
+        Merge and revert a branch which clears a virtual chassis's master, removes that device from it, clears the
+        chassis's owner and then deletes it, so the last reference released comes after the device leaves.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        owner = Owner.objects.create(name='Owner', group=OwnerGroup.objects.create(name='Owner Group'))
+        vc = VirtualChassis.objects.create(name='Test VC', owner=owner)
+        master, member = (
+            Device.objects.create(
+                name=f'VC Device {position}',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=position,
+            )
+            for position in (1, 2)
+        )
+        self._edit(vc, master=master)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(vc, master=None)
+            self._edit(master, virtual_chassis=None, vc_position=None)
+            self._edit(vc, owner=None)
+            with event_tracking(self._make_request()):
+                VirtualChassis.objects.get(pk=vc.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(VirtualChassis.objects.filter(pk=vc.pk).exists())
+        for device in (master, member):
+            device.refresh_from_db()
+            self.assertIsNone(device.virtual_chassis_id)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, master.pk)
+        self.assertEqual(vc.owner_id, owner.pk)
         for device, position in ((master, 1), (member, 2)):
             device.refresh_from_db()
             self.assertEqual(device.virtual_chassis_id, vc.pk)

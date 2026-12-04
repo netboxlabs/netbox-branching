@@ -431,7 +431,7 @@ class SquashMergeStrategy(MergeStrategy):
         Build the FK dependency graph between collapsed changes.
 
         Analyzes foreign key references in the data to determine which changes depend on others:
-        - UPDATEs that remove FK references must happen before DELETEs
+        - UPDATEs that remove FK references must happen before DELETEs, and after the deleted object's release
         - UPDATEs that add FK references must happen after CREATEs
         - CREATEs that reference other created objects must happen after those CREATEs
         - DELETEs of child objects must happen before DELETEs of parent objects
@@ -441,6 +441,7 @@ class SquashMergeStrategy(MergeStrategy):
         # Build lookup maps for efficient dependency checking
         deletes_map = {c.key: c for c in deletes}
         creates_map = {c.key: c for c in creates}
+        updates_map = {c.key: c for c in updates}
 
         # 1. Check UPDATEs for dependencies
         for update in updates:
@@ -459,6 +460,12 @@ class SquashMergeStrategy(MergeStrategy):
                     logger.debug(
                         f'    {delete_collapsed} depends on {update} (UPDATE removes FK reference before DELETE)'
                     )
+                    # The deleted object's own references are released first (a VC's master before it leaves)
+                    release_key = (*ref_key, RELEASE_KEY)
+                    if release_key in updates_map and release_key != update.key:
+                        update.depends_on.add(release_key)
+                        updates_map[release_key].depended_by.add(update.key)
+                        logger.debug(f'    {update} depends on {updates_map[release_key]} (released before UPDATE)')
 
             # Check if UPDATE references created object in postchange_data
             # This means the UPDATE needs the CREATE to exist first
