@@ -3,7 +3,7 @@ Squash merge strategy implementation with functions for collapsing and ordering 
 """
 
 import json
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from enum import StrEnum
 
 from django.contrib.contenttypes.fields import GenericForeignKey
@@ -21,8 +21,15 @@ from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
 
+# Key suffix of the synthetic UPDATE replaying references released before a DELETE
+RELEASE_KEY = 'release'
+
 # Rows fetched per query when refreshing squashed creates' private fields
 PRIVATE_FIELDS_CHUNK_SIZE = 1000
+
+
+# The ObjectChange metadata a synthetic UPDATE needs, kept in place of the change and its snapshots
+ChangeRef = namedtuple('ChangeRef', ('pk', 'time', 'request_id', 'changed_object_id', 'changed_object_type_id'))
 
 
 class ActionType(StrEnum):
@@ -51,8 +58,9 @@ class CollapsedChange:
         self.last_change = None  # The most recent ObjectChange (for metadata)
         self.synthetic = False  # True for UPDATEs injected by cycle breaking
         self.touched_fields = set()  # Fields altered by any individual UPDATE, even if net unchanged
-        self.field_changes = {}  # Field -> the last UPDATE that altered it
-        self.released_fields = {}  # Fields an UPDATE cleared before the DELETE -> that UPDATE
+        self.cleared_by = {}  # Field -> ChangeRef of the last UPDATE that set it to None
+        self.release = None  # ChangeRef of the last UPDATE that cleared a nullable FK before the DELETE
+        self.release_data = {}  # Fields the branch emptied before the DELETE, replayed with the release
 
         # Dependencies for ordering
         self.depends_on = set()  # Set of keys this change depends on
@@ -98,7 +106,11 @@ class CollapsedChange:
         pre, post = change.prechange_data or {}, change.postchange_data or {}
         changed = {k for k in pre.keys() | post.keys() if pre.get(k) != post.get(k)}
         self.touched_fields.update(changed)
-        self.field_changes.update(dict.fromkeys(changed, change))
+        if cleared := [k for k in changed if post.get(k) is None]:
+            ref = ChangeRef(
+                change.pk, change.time, change.request_id, change.changed_object_id, change.changed_object_type_id
+            )
+            self.cleared_by.update(dict.fromkeys(cleared, ref))
         if self.final_action is None:
             self.final_action = ActionType.UPDATE
             self._set_initial_data(change)
@@ -122,16 +134,35 @@ class CollapsedChange:
             self.postchange_data = {}
         elif self.final_action == ActionType.UPDATE:
             # UPDATE + DELETE = DELETE, remembering references the UPDATEs released first
-            self.released_fields = {
-                field: self.field_changes[field]
-                for field, value in self.prechange_data.items()
-                if value is not None and field in self.field_changes and self.postchange_data.get(field, value) is None
-            }
+            self._set_release()
+            self.cleared_by = {}
             self.final_action = ActionType.DELETE
             self.postchange_data = change.postchange_data
         else:
             # DELETE after DELETE or SKIP is unexpected
             logger.warning(f'  [{self.change_count}] Unexpected DELETE after {self.final_action} for {self}')
+
+    def _set_release(self):
+        """
+        Note the nullable FKs the UPDATEs cleared before the DELETE, with every field they emptied. A cleared FK
+        is only valid alongside the fields emptied with it (a rack with its position and face, a cable with its end).
+        """
+        emptied = {
+            field: self.postchange_data[field]
+            for field, value in self.prechange_data.items()
+            if value not in (None, '') and self.postchange_data.get(field, value) in (None, '')
+        }
+        refs = []
+        for field_name in emptied.keys() & self.cleared_by.keys():
+            try:
+                field = self.model_class._meta.get_field(field_name)
+            except FieldDoesNotExist:
+                continue
+            if isinstance(field, models.ForeignKey) and field.null:
+                refs.append(self.cleared_by[field_name])
+        if refs:
+            self.release = max(refs, key=lambda ref: ref.time)
+            self.release_data = emptied
 
     def _set_initial_data(self, change):
         """Helper to set initial pre/postchange data for first CREATE or UPDATE."""
@@ -588,7 +619,7 @@ class SquashMergeStrategy(MergeStrategy):
         return None
 
     @staticmethod
-    def _defer_fk(collapsed_changes, collapsed, field_name, last_change=None):
+    def _defer_fk(collapsed_changes, collapsed, field_name):
         """
         Break a cycle at ``collapsed``'s nullable FK ``field_name`` by removing the reference
         from the operation itself and pairing it with a synthetic UPDATE that carries the
@@ -627,7 +658,7 @@ class SquashMergeStrategy(MergeStrategy):
         update_collapsed.change_count = 1  # Synthetic update from split
         update_collapsed.final_action = ActionType.UPDATE
         update_collapsed.synthetic = True
-        update_collapsed.last_change = last_change or collapsed.last_change
+        update_collapsed.last_change = collapsed.last_change
 
         # The manual dependency edges below survive _build_fk_dependency_graph, which runs
         # afterwards and only adds to these sets. They are required in the DELETE direction
@@ -642,6 +673,11 @@ class SquashMergeStrategy(MergeStrategy):
             update_collapsed.postchange_data = dict(data)
             collapsed.depends_on.add(update_key)
             update_collapsed.depended_by.add(collapsed.key)
+            # A release replayed for this object (see _split_released_fks) lands first
+            release_key = (*collapsed.key[:2], RELEASE_KEY)
+            if release_key in collapsed_changes:
+                update_collapsed.depends_on.add(release_key)
+                collapsed_changes[release_key].depended_by.add(update_key)
         else:
             # CREATE lands without the reference, then the UPDATE adds it: NULL -> original.
             update_collapsed.prechange_data = dict(data)
@@ -654,20 +690,30 @@ class SquashMergeStrategy(MergeStrategy):
     @staticmethod
     def _split_released_fks(collapsed_changes, logger):
         """
-        Replay a nullable FK that the branch cleared before deleting its object as a synthetic UPDATE timed at the
-        clearing change, so objects that relied on the reference being released are updated after it.
+        Replay the nullable FKs that the branch cleared before deleting their object as one synthetic UPDATE, timed
+        at the last clearing change, so objects that relied on a reference being released are updated after it.
+
+        The UPDATE writes every field the branch emptied, not the FKs alone, so the object stays valid between the
+        release and the DELETE, and the DELETE's snapshot restores as valid on revert.
         """
         for collapsed in list(collapsed_changes.values()):
-            if collapsed.final_action != ActionType.DELETE:
+            if collapsed.final_action != ActionType.DELETE or collapsed.release is None:
                 continue
-            for field_name, change in collapsed.released_fields.items():
-                try:
-                    field = collapsed.model_class._meta.get_field(field_name)
-                except FieldDoesNotExist:
-                    continue
-                if isinstance(field, models.ForeignKey) and field.null:
-                    logger.debug(f'  Replaying release of {collapsed}.{field_name} before its DELETE')
-                    SquashMergeStrategy._defer_fk(collapsed_changes, collapsed, field_name, last_change=change)
+            logger.debug(f'  Replaying release of {collapsed} {sorted(collapsed.release_data)} before its DELETE')
+            original = collapsed.prechange_data
+            collapsed.prechange_data = {**original, **collapsed.release_data}
+
+            update_key = (*collapsed.key, RELEASE_KEY)
+            update_collapsed = CollapsedChange(update_key, collapsed.model_class)
+            update_collapsed.change_count = 1
+            update_collapsed.final_action = ActionType.UPDATE
+            update_collapsed.synthetic = True
+            update_collapsed.last_change = collapsed.release
+            update_collapsed.prechange_data = original
+            update_collapsed.postchange_data = dict(collapsed.prechange_data)
+            collapsed.depends_on.add(update_key)
+            update_collapsed.depended_by.add(collapsed.key)
+            collapsed_changes[update_key] = update_collapsed
 
     @staticmethod
     def _break_dependency_cycles(collapsed_changes, logger):

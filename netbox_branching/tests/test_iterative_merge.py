@@ -2426,6 +2426,68 @@ class BaseMergeTests(CableTestMixin):
             self.assertEqual(device.virtual_chassis_id, vc.pk)
             self.assertEqual(device.vc_position, position)
 
+    def test_merge_and_revert_unrack_then_delete_device(self):
+        """Merge and revert a branch which unracks a device, clearing its position and face, and then deletes it."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        rack = Rack.objects.create(name='Test Rack', site=site)
+        device = Device.objects.create(
+            name='Test Device',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            rack=rack,
+            position=10,
+            face=DeviceFaceChoices.FACE_FRONT,
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(device, position=None, face='')
+            self._edit(device, rack=None)
+            with event_tracking(self._make_request()):
+                Device.objects.get(pk=device.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
+        branch.revert(user=self.user, commit=True)
+
+        device.refresh_from_db()
+        self.assertEqual(device.rack_id, rack.pk)
+        self.assertEqual(device.position, 10)
+        self.assertEqual(device.face, DeviceFaceChoices.FACE_FRONT)
+
+    def test_merge_and_revert_delete_cable_then_device(self):
+        """Merge and revert a branch which deletes a cable and then one of the devices it connected."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        devices = [
+            Device.objects.create(name=name, site=site, device_type=self.device_type, role=self.device_role)
+            for name in ('Device A', 'Device B')
+        ]
+        interfaces = [Interface.objects.create(device=device, name='eth0', type='1000base-t') for device in devices]
+        cable = Cable(a_terminations=[interfaces[0]], b_terminations=[interfaces[1]])
+        cable.save()
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                Cable.objects.get(pk=cable.pk).delete()
+            with event_tracking(self._make_request()):
+                Device.objects.get(pk=devices[0].pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(Cable.objects.filter(pk=cable.pk).exists())
+        self.assertFalse(Device.objects.filter(pk=devices[0].pk).exists())
+
+        branch.revert(user=self.user, commit=True)
+
+        self.assertTrue(Cable.objects.filter(pk=cable.pk).exists())
+        for interface in interfaces:
+            interface.refresh_from_db()
+            self.assertEqual(interface.cable_id, cable.pk)
+
     def test_merge_and_revert_config_template_sync(self):
         """Merge and revert a branch which syncs a config template from its data file."""
         source = DataSource.objects.create(name='Data Source', type='local', source_url='file:///tmp/')
