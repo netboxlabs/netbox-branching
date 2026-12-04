@@ -5,6 +5,7 @@ Tests for Branch merge functionality with common base class and iterative merge 
 import hashlib
 import unittest.mock
 import uuid
+from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
@@ -13,6 +14,7 @@ from django.db import connections
 from django.test import RequestFactory, SimpleTestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from core.models import DataFile, DataSource, ObjectChange
 from dcim.choices import CableProfileChoices, DeviceFaceChoices, SubdeviceRoleChoices
@@ -1222,6 +1224,160 @@ class BaseMergeTests(CableTestMixin):
 
         site = Site.objects.get(id=site_id)
         self.assertLess(abs((site.created - original_created).total_seconds()), 0.01)
+
+    def test_revert_restore_keeps_last_updated(self):
+        """Restoring a deleted object whose change data has no last_updated (the default) must not null it. (#690)"""
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.get(pk=site.pk).delete()
+        change = self._assert_object_changes(branch, Site, site.pk, 1, ['delete']).get()
+        self.assertNotIn('last_updated', change.prechange_data)
+
+        branch.merge(user=self.user, commit=True)
+        branch.revert(user=self.user, commit=True)
+
+        restored = Site.objects.get(pk=site.pk)
+        self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
+        self.assertIsNotNone(restored.last_updated)
+
+    def test_revert_restore_uses_recorded_last_updated(self):
+        """Restoring a deleted object keeps a last_updated recorded in its change data, MPTT models included. (#690)"""
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            region = Region.objects.create(name='Region 1', slug='region-1')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.get(pk=site.pk).delete()
+            Region.objects.get(pk=region.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        # Record last_updated, as CHANGELOG_SKIP_EMPTY_CHANGES=False does
+        last_updated = timezone.now() - timedelta(days=30)
+        changes = {}
+        for obj in (site, region):
+            # revert() replays the branch's own changes
+            change = branch.get_changes().get(
+                changed_object_type=ContentType.objects.get_for_model(obj), changed_object_id=obj.pk, action='delete'
+            )
+            change.prechange_data['last_updated'] = last_updated.isoformat()
+            type(change).objects.using(branch.connection_name).filter(pk=change.pk).update(
+                prechange_data=change.prechange_data
+            )
+            changes[obj] = change
+
+        branch.revert(user=self.user, commit=True)
+
+        for obj, change in changes.items():
+            restored = type(obj).objects.get(pk=obj.pk)
+            self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
+            self.assertEqual(restored.last_updated, last_updated)
+
+    def test_merge_create_populates_pre_save_fields(self):
+        """
+        A merged CREATE keeps the values its change data recorded, dates a missing created with the change's time and
+        last_updated with the time of the merge, and recomputes any other pre_save() field left empty. (#690)
+        """
+        branch = self._create_and_provision_branch()
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with activate_branch(branch), event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            region = Region.objects.create(name='Region 1', slug='region-1')
+            device = Device.objects.create(
+                name='Device 1', site=site, device_type=self.device_type, role=self.device_role
+            )
+            complete = Interface.objects.create(device=device, name='eth1', type='1000base-t')
+            partial = Interface.objects.create(device=device, name='eth2', type='1000base-t')
+
+        changes = {
+            obj: self._assert_object_changes(branch, type(obj), obj.pk, 1, ['create']).get()
+            for obj in (region, complete, partial)
+        }
+        for change in changes.values():
+            self.assertNotIn('last_updated', change.postchange_data)
+
+        # A CREATE whose data also lacks created and _name, as reported from production
+        data = {k: v for k, v in changes[partial].postchange_data.items() if k not in ('created', '_name')}
+        type(changes[partial]).objects.using(branch.connection_name).filter(pk=changes[partial].pk).update(
+            postchange_data=data
+        )
+
+        # A last_updated recorded in the branch must not date the row in main either
+        data = {**changes[complete].postchange_data, 'last_updated': (timezone.now() - timedelta(days=30)).isoformat()}
+        type(changes[complete]).objects.using(branch.connection_name).filter(pk=changes[complete].pk).update(
+            postchange_data=data
+        )
+
+        merge_started = timezone.now()
+        branch.merge(user=self.user, commit=True)
+
+        # Both the raw save path (Interface) and the MPTT path (Region) keep the recorded created
+        for obj in (complete, region):
+            merged = type(obj).objects.get(pk=obj.pk)
+            self.assertEqual(merged.created, parse_datetime(changes[obj].postchange_data['created']))
+            self.assertGreaterEqual(merged.last_updated, merge_started)
+        self.assertEqual(Interface.objects.get(pk=complete.pk)._name, complete._name)
+
+        merged = Interface.objects.get(pk=partial.pk)
+        self.assertEqual(merged.created, changes[partial].time)
+        self.assertGreaterEqual(merged.last_updated, merge_started)
+        self.assertEqual(merged._name, partial._name)
+
+    def test_merge_create_then_update_dates_created_from_create(self):
+        """A created missing from the change data is dated by the CREATE, not by a later update of the object."""
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        self._edit_description(branch, Site, site.pk, 'Updated')
+
+        create, update = self._assert_object_changes(branch, Site, site.pk, 2, ['create', 'update']).order_by('time')
+        changes = type(create).objects.using(branch.connection_name)
+        for change in (create, update):
+            data = {k: v for k, v in change.postchange_data.items() if k != 'created'}
+            changes.filter(pk=change.pk).update(postchange_data=data)
+        changes.filter(pk=update.pk).update(time=create.time + timedelta(hours=1))
+
+        branch.merge(user=self.user, commit=True)
+
+        merged = Site.objects.get(pk=site.pk)
+        self.assertEqual(merged.description, 'Updated')
+        self.assertEqual(merged.created, create.time)
+
+    def test_revert_restore_ignores_malformed_timestamp(self):
+        """A malformed timestamp in the change data doesn't fail the restore of a deleted object."""
+        with event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            Site.objects.get(pk=site.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        # revert() replays the branch's own changes
+        change = branch.get_changes().get(changed_object_id=site.pk, action='delete')
+        data = {**change.prechange_data, 'created': 'not-a-date', 'last_updated': 'not-a-date'}
+        type(change).objects.using(branch.connection_name).filter(pk=change.pk).update(prechange_data=data)
+
+        branch.revert(user=self.user, commit=True)
+
+        restored = Site.objects.get(pk=site.pk)
+        self.assertIsNotNone(restored.created)
+        self.assertIsNotNone(restored.last_updated)
 
     def test_merge_many_to_many_tags(self):
         """
