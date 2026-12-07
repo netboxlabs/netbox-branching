@@ -99,11 +99,14 @@ class CollapsedChange:
         pre, post = change.prechange_data or {}, change.postchange_data or {}
         touched = {k for k in pre.keys() | post.keys() if pre.get(k) != post.get(k)}
         self.touched_fields.update(touched)
-        # Without a pre-change snapshot every set field looks altered, so nothing can be dated to this change
+        # Without a pre-change snapshot every set field looks altered, so nothing can be dated to this change and
+        # any field it sets may have changed since an earlier dated UPDATE
         if pre:
             self.touched_at.update(dict.fromkeys(touched, (change.time, change.pk)))
         else:
             self.undated = True
+            for name in post:
+                self.touched_at.pop(name, None)
         if self.final_action is None:
             self.final_action = ActionType.UPDATE
             self._set_initial_data(change)

@@ -449,6 +449,51 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
         self.assertIsNone(vc.master_id)
         self.assertFalse(Device.objects.filter(pk=device.pk).exists())
 
+    def test_merge_and_revert_virtual_chassis_master_reassigned_without_snapshot(self):
+        """
+        An UPDATE logged without a pre-change snapshot undates the fields it sets, so the chassis' master moving to
+        a new member isn't dated to an earlier, snapshotted change of master and the member's virtual_chassis isn't
+        deferred past it.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        existing = Device.objects.create(
+            name='Existing',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=1,
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(vc, master=existing)
+            with event_tracking(self._make_request()):
+                device = Device.objects.create(
+                    name='Device', site=site, device_type=self.device_type, role=self.device_role
+                )
+            self._edit(device, virtual_chassis=VirtualChassis.objects.get(pk=vc.pk), vc_position=2)
+            self._edit(vc, master=device)
+            # Simulate the last change of master logged without a pre-change snapshot
+            changes = ObjectChange.objects.using(branch.connection_name)
+            last = changes.filter(
+                action='update', changed_object_type=ContentType.objects.get_for_model(VirtualChassis)
+            ).latest('time')
+            changes.filter(pk=last.pk).update(prechange_data=None)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, device.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
     def test_merge_and_revert_virtual_chassis_master_primary_ip_on_later_member(self):
         """
         A member which joins an existing virtual chassis after its master was designated stays a member on CREATE:
