@@ -446,6 +446,15 @@ class DisplayURLAPITestCase(BaseAPITestCase, TestCase):
         self.assertEqual(detail['display_url'], expected)
         self.assertEqual(self._get('branch-list')['results'][0]['display_url'], expected)
 
+    def test_branch_display_url_requested_fields(self):
+        url = reverse('plugins-api:netbox_branching-api:branch-list') + '?fields=id,display_url'
+        response = self.client.get(url, **self.header)
+        self.assertEqual(response.status_code, 200)
+        result = json.loads(response.content)['results'][0]
+        self.assertEqual(
+            result, {'id': self.branch.pk, 'display_url': f'http://testserver{self.branch.get_absolute_url()}'}
+        )
+
     def test_changediff_display_url(self):
         expected = f'http://testserver{self.diff.get_absolute_url()}'
         detail = self._get('changediff-detail', kwargs={'pk': self.diff.pk})
