@@ -9,6 +9,7 @@ from core.choices import ObjectChangeActionChoices
 from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
+from ..utilities import UniqueValueReleaser
 from .strategy import MergeStrategy
 
 __all__ = ('IterativeMergeStrategy',)
@@ -26,11 +27,15 @@ class IterativeMergeStrategy(MergeStrategy):
         models = set()
         applied_pks_by_model = {}
 
-        for change in changes:
+        # Unique values handed between objects within one request are freed first, as the source did
+        changes = list(changes)
+        releaser = UniqueValueReleaser(changes, per_request=True)
+        for index, change in enumerate(changes):
             model_class = change.changed_object_type.model_class()
             models.add(model_class)
             if change.action != ObjectChangeActionChoices.ACTION_DELETE:
                 applied_pks_by_model.setdefault(model_class, []).append(change.changed_object_id)
+            releaser.release(index, change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = change.request_id
                 request.user = change.user
@@ -53,11 +58,14 @@ class IterativeMergeStrategy(MergeStrategy):
         restored_pks_by_model = {}
 
         # Undo each change from the Branch
-        for change in changes:
+        changes = list(changes)
+        releaser = UniqueValueReleaser(changes, reverse=True, per_request=True)
+        for index, change in enumerate(changes):
             model_class = change.changed_object_type.model_class()
             models.add(model_class)
             if change.action != ObjectChangeActionChoices.ACTION_CREATE:
                 restored_pks_by_model.setdefault(model_class, []).append(change.changed_object_id)
+            releaser.release(index, change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = change.request_id
                 request.user = change.user

@@ -1,21 +1,23 @@
 import datetime
+import json
 import logging
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 
 from asgiref.local import Local
 from django.apps import apps
 from django.contrib import messages
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, connections
-from django.db.models import ForeignKey, ManyToManyField
+from django.db.models import ForeignKey, ManyToManyField, UniqueConstraint
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from core.choices import JobStatusChoices
+from core.choices import JobStatusChoices, ObjectChangeActionChoices
 from netbox.plugins import get_plugin_config
 from netbox.utils import register_request_processor
 
@@ -55,6 +57,7 @@ __all__ = (
     'ChangeSummary',
     'DynamicSchemaDict',
     'ListHandler',
+    'UniqueValueReleaser',
     'activate_branch',
     'clear_mptt_fields',
     'close_old_branch_connections',
@@ -313,16 +316,42 @@ def strip_schema_local_references(model, data):
     return data
 
 
+def strip_counter_cache_fields(model, data):
+    """
+    Return a copy of serialized object data without counter cache fields, which the destination's counter signals
+    maintain as the related objects are replayed.
+    """
+    from utilities.fields import CounterCacheField
+
+    if data is None:
+        return None
+    if model is None:
+        return dict(data)
+    counters = {field.name for field in model._meta.concrete_fields if isinstance(field, CounterCacheField)}
+    return {k: v for k, v in data.items() if k not in counters}
+
+
 def get_tables_to_replicate():
     """
     Return an ordered list of database tables to replicate when provisioning a new schema.
+
+    Tables which don't exist in main are skipped (with a warning), since there is nothing to copy. A model can
+    resolve without having a table in main, e.g. one a plugin created in a branch which hasn't been merged.
     """
     tables = set()
+    missing_tables = set()
+    existing_tables = set(connection.introspection.table_names())
+
+    def add_table(db_table):
+        if db_table in existing_tables:
+            tables.add(db_table)
+        else:
+            missing_tables.add(db_table)
 
     branch_aware_models = [ot.model_class() for ot in get_branchable_object_types() if ot.model_class() is not None]
     for model in branch_aware_models:
         # Capture the model's table
-        tables.add(model._meta.db_table)
+        add_table(model._meta.db_table)
 
         # Capture any M2M fields which reference other replicated models
         for m2m_field in model._meta.local_many_to_many:
@@ -331,14 +360,13 @@ def get_tables_to_replicate():
                 m2m_table = m2m_field.through._meta.db_table
             else:
                 m2m_table = m2m_field._get_m2m_db_table(model._meta)
-            tables.add(m2m_table)
+            add_table(m2m_table)
 
     # A model that a plugin's resolver makes branchable without change logging has no branching
     # feature, but the router sends its queries to the branch, so the branch needs its table too.
     if _branching_resolvers:
         from netbox.models.features import ChangeLoggingMixin
 
-        existing_tables = set(connection.introspection.table_names())
         for model in apps.get_models(include_auto_created=True):
             meta = model._meta
             if (
@@ -357,7 +385,10 @@ def get_tables_to_replicate():
                         m2m_table = m2m_field.through._meta.db_table
                     else:
                         m2m_table = m2m_field._get_m2m_db_table(meta)
-                    tables.add(m2m_table)
+                    add_table(m2m_table)
+
+    if missing_tables:
+        logger.warning('Not replicating tables missing from main: %s', ', '.join(sorted(missing_tables)))
 
     return sorted(tables)
 
@@ -503,7 +534,7 @@ def _deep_merge_dict(target, source):
     return target
 
 
-def update_object(instance, data, using):
+def update_object(instance, data, using, released_values=None):
     """
     Set an attribute on an object depending on the type of model field.
 
@@ -514,12 +545,16 @@ def update_object(instance, data, using):
 
     The migrator hook is internal and subject to change; external plugins
     should not rely on it.
+
+    ``released_values`` holds unique values UniqueValueReleaser NULLed in the row; the snapshot logs them instead.
     """
     # Avoid AppRegistryNotReady exception
     from taggit.managers import TaggableManager
 
     logger = logging.getLogger('netbox_branching.utilities.update_object')
     instance.snapshot()
+    if released_values:
+        instance._prechange_snapshot.update(released_values)
     m2m_assignments = {}
 
     data = resolve_objectchange_field_migration(type(instance), data)
@@ -563,6 +598,101 @@ def update_object(instance, data, using):
 
     for m2m_manager, value in m2m_assignments.items():
         m2m_manager.set(value)
+
+
+@cache
+def _nullable_unique_fields(model):
+    """
+    Return (field, constraint) for each nullable field of the model's UniqueConstraints whose NULLs are distinct.
+    """
+    return tuple(
+        (field, constraint)
+        for constraint in model._meta.constraints
+        if isinstance(constraint, UniqueConstraint) and constraint.fields and constraint.nulls_distinct is not False
+        for field in (model._meta.get_field(name) for name in constraint.fields)
+        if field.null
+    )
+
+
+class UniqueValueReleaser:
+    """
+    Replays the unlogged step that lets a group of UPDATEs hand unique values between objects (e.g. swapping
+    positions): before an UPDATE writes a value held by another object whose own later UPDATE in the group moves
+    it away, that object's field is NULLed with a queryset update, skipping validation and signals as the source
+    did. Each change is validated on its own, so replaying the UPDATEs alone would collide. Replay order is never
+    changed; with ``per_request``, only a later UPDATE from the same request counts as moving the value away.
+    """
+
+    def __init__(self, changes, reverse=False, per_request=False):
+        self.changes = changes
+        self.per_request = per_request
+        self.targets = {}  # index -> (moved unique field values, full target snapshot)
+        self.pending = defaultdict(list)  # (model, pk) -> [(index, moved unique field values)]
+        for index, change in enumerate(changes):
+            if change.action != ObjectChangeActionChoices.ACTION_UPDATE:
+                continue
+            model = change.changed_object_type.model_class()
+            # Raw snapshots: the cached *_clean views must not be built before apply() runs data migrators
+            source, target = change.prechange_data or {}, change.postchange_data or {}
+            if reverse:
+                source, target = target, source
+            moved = {
+                field.name: target[field.name]
+                for field, _ in _nullable_unique_fields(model)
+                if field.name in target and target[field.name] != source.get(field.name)
+            }
+            if moved:
+                self.targets[index] = (moved, target)
+                self.pending[(model, change.changed_object_id)].append((index, moved))
+
+    def _moves_away(self, model, pk, field_name, value, index):
+        request_id = self.changes[index].request_id
+        return any(
+            i > index
+            and field_name in moved
+            and moved[field_name] != value
+            and (not self.per_request or self.changes[i].request_id == request_id)
+            for i, moved in self.pending.get((model, pk), ())
+        )
+
+    def release(self, index, change, using, logger):
+        """
+        Free the unique values the UPDATE at ``index`` writes, before it is applied.
+        """
+        if index not in self.targets:
+            return
+        moved, target = self.targets[index]
+        model = change.changed_object_type.model_class()
+        manager = model._base_manager.using(using)
+        for field, constraint in _nullable_unique_fields(model):
+            if (value := moved.get(field.name)) is None:
+                continue
+            fields = [model._meta.get_field(name) for name in constraint.fields]
+            lookup = {f.attname: target[f.name] for f in fields if f.name in target}
+            if missing := [f.attname for f in fields if f.attname not in lookup]:
+                if (current := manager.filter(pk=change.changed_object_id).values(*missing).first()) is None:
+                    continue
+                lookup.update(current)
+            if None in lookup.values():
+                continue
+            holders = manager.filter(**lookup).exclude(pk=change.changed_object_id)
+            if constraint.condition is not None:
+                holders = holders.filter(constraint.condition)
+            for pk, original in holders.values_list('pk', field.attname):
+                if self._moves_away(model, pk, field.name, value, index):
+                    logger.debug(f'Releasing {field.name}={value!r} from {model._meta.verbose_name} {pk}')
+                    manager.filter(pk=pk).update(**{field.attname: None})
+                    self._keep_original(model, pk, field.name, original, index)
+
+    def _keep_original(self, model, pk, field_name, original, index):
+        # The holder's next change snapshots the NULLed row, so hand it the released value to log as prechange
+        original = json.loads(json.dumps(original, cls=DjangoJSONEncoder))  # as the change log serializes it
+        for change in self.changes[index + 1 :]:
+            if change.changed_object_type.model_class() is model and change.changed_object_id == pk:
+                if change.released_values is None:
+                    change.released_values = {}
+                change.released_values.setdefault(field_name, original)
+                return
 
 
 def record_applied_change(instance, branch, **kwargs):

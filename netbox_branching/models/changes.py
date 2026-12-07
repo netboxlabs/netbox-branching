@@ -1,22 +1,26 @@
 import logging
+from collections import defaultdict
 from functools import cached_property
 
 from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
 from django.contrib.postgres.fields import ArrayField
+from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 from django.urls import reverse
-from django.utils.dateparse import parse_datetime
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from mptt.models import MPTTModel
 
 from core.choices import ObjectChangeActionChoices
 from core.models import ObjectChange as ObjectChange_
-from netbox.models.features import ChangeLoggingMixin
+from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.utilities import (
     clear_mptt_fields,
     diff_for_merge,
     full_clean_with_file_check,
     resolve_objectchange_field_migration,
+    strip_counter_cache_fields,
     strip_schema_local_references,
     update_object,
 )
@@ -30,33 +34,38 @@ __all__ = (
 )
 
 
-def _prechange_changelog_timestamps(instance, payload):
-    """Read created/last_updated from a raw (un-cleaned) ObjectChange payload.
-    diff_exclude_fields() strips both from the *_clean view used for diffing
-    and deserializing, so a deserialized instance never has them regardless of
-    what the change actually recorded -- but the raw JSON payload still does.
-    None for a model without these fields."""
-    if not isinstance(instance, ChangeLoggingMixin):
-        return None
-    payload = payload or {}
-    return (
-        parse_datetime(payload['created']) if payload.get('created') else None,
-        parse_datetime(payload['last_updated']) if payload.get('last_updated') else None,
-    )
-
-
-def _restore_changelog_timestamps(instance, snapshot, using):
-    """Write a timestamp snapshot back after a real save(), via a targeted
-    update() rather than another save()."""
-    if snapshot is None:
-        return
-    created, last_updated = snapshot
-    type(instance)._base_manager.using(using).filter(pk=instance.pk).update(
-        created=created,
-        last_updated=last_updated,
-    )
-    instance.created = created
-    instance.last_updated = last_updated
+def _populate_pre_save_fields(instance, data, time, using=None, modified=None):
+    """
+    Set the fields which rely on pre_save() on a replayed INSERT: the recorded value, else `time`, else pre_save().
+    Pass `using` once the row is saved to also write them to it with update(); a missing value is never nulled.
+    `modified` dates the auto_now fields in place of their recorded value.
+    pre_save() is only called on empty fields whose class overrides it; a malformed recorded timestamp falls back to
+    `time`.
+    """
+    data = data or {}
+    values = {}
+    for field in instance._meta.concrete_fields:
+        # Reading a generated field on an unsaved instance queries for a row which does not exist yet
+        if field.generated:
+            continue
+        current = getattr(instance, field.attname)
+        if modified and getattr(field, 'auto_now', False):
+            value = field.to_python(modified)
+        elif getattr(field, 'auto_now', False) or getattr(field, 'auto_now_add', False):
+            try:
+                value = field.to_python(data.get(field.name) or time)
+            except ValidationError:
+                value = field.to_python(time)
+        elif current in field.empty_values and type(field).pre_save is not models.Field.pre_save:
+            value = field.pre_save(instance, add=True)
+        else:
+            continue
+        if value not in field.empty_values and value != current:
+            values[field.attname] = value
+    if values and using is not None:
+        type(instance)._base_manager.using(using).filter(pk=instance.pk).update(**values)
+    for attname, value in values.items():
+        setattr(instance, attname, value)
 
 
 class ObjectChange(ObjectChange_):
@@ -66,6 +75,8 @@ class ObjectChange(ObjectChange_):
 
     # Set by the squash strategy, see get_merge_data()
     replay_fields = ()
+    # Set by UniqueValueReleaser: {field name: value} NULLed in the row before this change replays
+    released_values = None
 
     class Meta:
         proxy = True
@@ -94,6 +105,7 @@ class ObjectChange(ObjectChange_):
 
         Fields in ``replay_fields`` are written from the target snapshot even when net unchanged, since a side effect
         replayed earlier may have reset them; dicts are left to the nested diff to preserve sibling keys. (#688)
+        Counter cache fields are dropped; the destination's counter signals maintain them.
         """
         source, target = self.prechange_data_clean, self.postchange_data_clean
         if reverse:
@@ -102,7 +114,7 @@ class ObjectChange(ObjectChange_):
         for field in self.replay_fields:
             if field not in data and field in target and not isinstance(target[field], dict):
                 data[field] = target[field]
-        return data
+        return strip_counter_cache_fields(self.changed_object_type.model_class(), data)
 
     def apply(self, branch, using=DEFAULT_DB_ALIAS, logger=None, skip_missing=False):
         """
@@ -119,12 +131,16 @@ class ObjectChange(ObjectChange_):
         if self.action == ObjectChangeActionChoices.ACTION_CREATE:
             # Rows of schema-local models are rebuilt in the destination, so the source's IDs are meaningless there.
             # UPDATE and restore replay *_clean data, which drops private fields such as _path; only CREATE needs this.
-            data = strip_schema_local_references(model, self.postchange_data)
+            data = strip_counter_cache_fields(model, strip_schema_local_references(model, self.postchange_data))
             if hasattr(model, 'deserialize_object'):
                 instance = model.deserialize_object(data, pk=self.changed_object_id)
             else:
                 instance = deserialize_object(model, data, pk=self.changed_object_id)
             full_clean_with_file_check(instance.object, logger)
+
+            # A merge changes the row in main now; a sync copies a row which main has already dated
+            time = self.time or timezone.now()
+            modified = timezone.now() if using == DEFAULT_DB_ALIAS else None
 
             # For MPTT models, clear the tree fields and bypass the raw save path so
             # MPTT recomputes them against the local tree state. The values captured in
@@ -144,7 +160,11 @@ class ObjectChange(ObjectChange_):
                 instance.object.save(using=using, force_insert=True)
                 for accessor_name, object_list in (instance.m2m_data or {}).items():
                     getattr(instance.object, accessor_name).set(object_list)
+                # A real save() re-dates the object, so correct the saved row
+                _populate_pre_save_fields(instance.object, data, time, using, modified=modified)
             else:
+                # The raw save skips pre_save() and writes attribute values as-is, so set them first
+                _populate_pre_save_fields(instance.object, data, time, modified=modified)
                 instance.save(using=using)
 
         # Modifying an object
@@ -154,7 +174,7 @@ class ObjectChange(ObjectChange_):
                 logger.debug(f'Updating {model._meta.verbose_name} {instance}')
                 # Use a deletion-aware payload (pre -> post) rather than diff()['post'],
                 # which cannot represent removed nested JSON keys. (#592)
-                update_object(instance, self.get_merge_data(), using=using)
+                update_object(instance, self.get_merge_data(), using=using, released_values=self.released_values)
             except model.DoesNotExist:
                 if skip_missing:
                     logger.debug(f'{model._meta.verbose_name} ID {self.changed_object_id} already deleted; skipping')
@@ -196,11 +216,14 @@ class ObjectChange(ObjectChange_):
         elif self.action == ObjectChangeActionChoices.ACTION_UPDATE:
             instance = model.objects.using(using).get(pk=self.changed_object_id)
             # Reverse direction (post -> pre); keys the branch added are removed. (#592)
-            update_object(instance, self.get_merge_data(reverse=True), using=using)
+            update_object(
+                instance, self.get_merge_data(reverse=True), using=using, released_values=self.released_values
+            )
 
         # Restoring a deleted object
         elif self.action == ObjectChangeActionChoices.ACTION_DELETE:
-            deserialized = deserialize_object(model, self.prechange_data_clean, pk=self.changed_object_id)
+            data = strip_counter_cache_fields(model, self.prechange_data_clean)
+            deserialized = deserialize_object(model, data, pk=self.changed_object_id)
             instance = deserialized.object
             logger.debug(f'Restoring {model._meta.verbose_name} {instance}')
 
@@ -228,11 +251,10 @@ class ObjectChange(ObjectChange_):
             # bypassing any model-defined save() (e.g. schema DDL a save() override applies)
             # and skipping auto_now/auto_now_add. But a real save() on an adding instance
             # re-triggers auto_now/auto_now_add itself, overwriting created/last_updated
-            # with the current time -- restore the *original* values afterward, sourced
-            # from the raw prechange_data (diff_exclude_fields() strips them from
-            # prechange_data_clean, which is what `instance` was deserialized from, so
-            # they're never set on it in the first place).
-            timestamps = _prechange_changelog_timestamps(instance, self.prechange_data)
+            # with the current time -- restore the values recorded in the raw prechange_data
+            # afterward (diff_exclude_fields() strips them from prechange_data_clean, which
+            # `instance` was deserialized from). A value that was not recorded, as
+            # last_updated is not by default, keeps the time set by save().
             if isinstance(instance, MPTTModel):
                 clear_mptt_fields(instance)
                 instance.save(using=using, force_insert=True)
@@ -240,7 +262,7 @@ class ObjectChange(ObjectChange_):
                 instance.save(using=using)
             for accessor_name, object_list in (deserialized.m2m_data or {}).items():
                 getattr(instance, accessor_name).set(object_list)
-            _restore_changelog_timestamps(instance, timestamps, using)
+            _populate_pre_save_fields(instance, self.prechange_data, None, using)
 
     undo.alters_data = True
 
@@ -285,6 +307,52 @@ class ChangeDiff(models.Model):
     def get_action_color(self):
         return ObjectChangeActionChoices.colors.get(self.action)
 
+    @classmethod
+    def resolve_objects(cls, diffs):
+        """
+        Look up the changed object of each ChangeDiff in main, making one query per object type. An object created in
+        the branch isn't in main (nor, for a type also created there, is its table) until the branch is merged, so
+        until then it is left as None.
+        """
+        diffs = [diff for diff in diffs if not hasattr(diff, '_changed_object')]
+        branch_model = cls._meta.get_field('branch').related_model
+        uncached_branch_ids = {diff.branch_id for diff in diffs if not cls.branch.is_cached(diff)}
+        branches = branch_model.objects.in_bulk(uncached_branch_ids) if uncached_branch_ids else {}
+
+        merged_statuses = (BranchStatusChoices.MERGED, BranchStatusChoices.ARCHIVED)
+        groups = defaultdict(list)
+        for diff in diffs:
+            branch = diff.branch if cls.branch.is_cached(diff) else branches[diff.branch_id]
+            diff._changed_object = None
+            if diff.action == ObjectChangeActionChoices.ACTION_CREATE and branch.status not in merged_statuses:
+                continue
+            groups[diff.object_type_id].append(diff)
+
+        for object_type_id, group in groups.items():
+            model = ContentType.objects.get_for_id(object_type_id).model_class()
+            if model is None:
+                continue
+            objects = model._base_manager.using(DEFAULT_DB_ALIAS).in_bulk({diff.object_id for diff in group})
+            for diff in group:
+                diff._changed_object = objects.get(diff.object_id)
+
+    def get_object(self):
+        """
+        Return the changed object as it is in main (see resolve_objects()), or None if it isn't there.
+        """
+        if not hasattr(self, '_changed_object'):
+            self.resolve_objects([self])
+        return self._changed_object
+
+    def get_object_url(self):
+        """
+        Return the URL of the changed object in main, if it is there and has one.
+        """
+        obj = self.get_object()
+        if obj is None or not hasattr(obj, 'get_absolute_url'):
+            return None
+        return obj.get_absolute_url()
+
     def _update_conflicts(self):
         """
         Record any conflicting changes between the modified and current object data.
@@ -292,7 +360,10 @@ class ChangeDiff(models.Model):
         ``original``, ``modified``, and ``current`` are each passed through any
         registered ObjectChange field migrators before comparison so that a
         rename in one snapshot doesn't appear as a divergent key set.  Models
-        without a registered migrator are compared as-is.
+        without a registered migrator are compared as-is. Counter cache fields
+        are ignored for updates, since merge doesn't write them, but kept for
+        deletes, where a moved counter means main changed the children the
+        delete will cascade to.
 
         The migrator hook is internal and subject to change; external plugins
         should not rely on it.
@@ -300,9 +371,11 @@ class ChangeDiff(models.Model):
         if self.original is None:
             return
         model = self.object_type.model_class()
-        original = resolve_objectchange_field_migration(model, self.original)
-        modified = resolve_objectchange_field_migration(model, self.modified)
-        current = resolve_objectchange_field_migration(model, self.current)
+        original, modified, current = (
+            resolve_objectchange_field_migration(model, data) for data in (self.original, self.modified, self.current)
+        )
+        if self.action == ObjectChangeActionChoices.ACTION_UPDATE:
+            original, modified, current = (strip_counter_cache_fields(model, d) for d in (original, modified, current))
         conflicts = None
         if self.action == ObjectChangeActionChoices.ACTION_UPDATE:
             if current is None:

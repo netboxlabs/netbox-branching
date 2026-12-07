@@ -17,6 +17,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import connections
 from django.test import RequestFactory
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 
 from core.models import ObjectChange as CoreObjectChange
 from dcim.choices import CableProfileChoices
@@ -28,6 +29,7 @@ from dcim.models import (
     DeviceType,
     FrontPort,
     Interface,
+    InterfaceTemplate,
     Manufacturer,
     Platform,
     PortMapping,
@@ -162,6 +164,39 @@ class SyncTestCase(CableTestMixin, FastTeardownTransactionTestCase):
 
         branch.refresh_from_db()
         self.assertGreater(branch.last_sync, initial_last_sync)
+
+    def test_sync_create_populates_last_updated(self):
+        """A CREATE synced from main, whose change data has no last_updated by default, is dated in the branch."""
+        branch = self._create_and_provision_branch()
+
+        with event_tracking(self._make_request()):
+            site = Site.objects.create(name='Brand New', slug='brand-new')
+        change = branch.get_unsynced_changes().get(changed_object_id=site.pk, action='create')
+        self.assertNotIn('last_updated', change.postchange_data)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            synced = Site.objects.get(pk=site.pk)
+        self.assertEqual(synced.created, parse_datetime(change.postchange_data['created']))
+        self.assertEqual(synced.last_updated, change.time)
+
+    def test_sync_counter_cache_in_create(self):
+        """A CREATE whose recorded data already counts its children doesn't double the counter when synced."""
+        branch = self._create_and_provision_branch()
+        tag = Tag.objects.create(name='Counter Tag', slug='counter-tag')
+
+        # Tagging in the same request rewrites the CREATE's postchange_data with the current counter value.
+        with event_tracking(self._make_request()):
+            device_type = DeviceType.objects.create(manufacturer=self.manufacturer, model='DT2', slug='dt2')
+            InterfaceTemplate.objects.create(device_type=device_type, name='eth0', type='1000base-t')
+            device_type = DeviceType.objects.get(pk=device_type.pk)
+            device_type.tags.add(tag)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self.assertEqual(DeviceType.objects.get(pk=device_type.pk).interface_template_count, 1)
 
     # -------------------------------------------------------------------------
     # Conflict / concurrent modification scenarios
@@ -1298,6 +1333,120 @@ class SyncTestCase(CableTestMixin, FastTeardownTransactionTestCase):
 
         branch.refresh_from_db()
         self.assertGreater(branch.last_sync, initial_last_sync)
+
+    def test_sync_virtual_chassis_position_swap(self):
+        """
+        Members swapping positions in main the way the virtual chassis edit view does it: the positions are freed
+        by an unlogged queryset update, so main's changelog holds only two UPDATEs that collide with each other.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='VC Site', slug='vc-site')
+            vc = VirtualChassis.objects.create(name='Test VC')
+            device1 = Device.objects.create(
+                name='Member 1',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=1,
+            )
+            device2 = Device.objects.create(
+                name='Member 2',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=2,
+            )
+
+        branch = self._create_and_provision_branch()
+
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+        with event_tracking(request):
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self.assertEqual(Device.objects.get(pk=device1.pk).vc_position, 2)
+            self.assertEqual(Device.objects.get(pk=device2.pk).vc_position, 1)
+
+    def test_sync_virtual_chassis_position_swap_touched_member(self):
+        """
+        Members the branch has edited are freed by the replayed swap; the synthetic sync changes must still log their
+        original positions, so the branch merges and reverts cleanly.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='VC Site', slug='vc-site')
+            vc = VirtualChassis.objects.create(name='Test VC')
+            device1 = Device.objects.create(
+                name='Member 1',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=1,
+            )
+            device2 = Device.objects.create(
+                name='Member 2',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=2,
+            )
+
+        branch = self._create_and_provision_branch(merge_strategy=BranchMergeStrategyChoices.ITERATIVE)
+        with activate_branch(branch), event_tracking(self.request):
+            for member in Device.objects.filter(pk__in=(device1.pk, device2.pk)):
+                member.snapshot()
+                member.description = 'Edited in branch'
+                member.save()
+
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+        with event_tracking(request):
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        branch.sync(user=self.user, commit=True)
+
+        device_type = ContentType.objects.get_for_model(Device)
+        for device, pre, post in ((device1, 1, 2), (device2, 2, 1)):
+            sync_change = (
+                CoreObjectChange.objects.using(branch.connection_name)
+                .filter(changed_object_type=device_type, changed_object_id=device.pk)
+                .latest('pk')
+            )
+            self.assertEqual(sync_change.prechange_data['vc_position'], pre)
+            self.assertEqual(sync_change.postchange_data['vc_position'], post)
+
+        branch.merge(user=self.user, commit=True)
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual((device1.vc_position, device2.vc_position), (2, 1))
+        self.assertEqual(device2.description, 'Edited in branch')
+
+        # Undoing the synthetic sync changes restores the positions the branch had before the sync
+        branch.revert(user=self.user, commit=True)
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual((device1.vc_position, device2.vc_position), (1, 2))
+        self.assertEqual(device2.description, '')
 
     # -------------------------------------------------------------------------
     # Cable path scenarios

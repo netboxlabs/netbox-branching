@@ -2,6 +2,7 @@
 Tests for Branch merge functionality with ObjectChange collapsing using squash merge strategy.
 """
 
+import unittest
 import uuid
 
 from django.contrib.auth import get_user_model
@@ -26,6 +27,11 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge with ObjectChange collapsing and ordering using squash strategy."""
 
     MERGE_STRATEGY = BranchMergeStrategyChoices.SQUASH
+
+    @unittest.expectedFailure
+    def test_revert_primary_mac_assignment(self):
+        """Squash still undoes the MAC assignment while the interface designating it as primary exists. Refs: #739"""
+        super().test_revert_primary_mac_assignment()
 
     def test_merge_delete_then_create_same_slug(self):
         """

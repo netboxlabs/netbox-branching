@@ -2,10 +2,13 @@
 Squash merge strategy implementation with functions for collapsing and ordering ObjectChanges.
 """
 
+import json
+from collections import defaultdict
 from enum import StrEnum
 
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
+from django.core import serializers
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 
@@ -13,9 +16,13 @@ from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
 from ..signals import squash_dependency_graph_built
+from ..utilities import UniqueValueReleaser
 from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
+
+# Rows fetched per query when refreshing squashed creates' private fields
+PRIVATE_FIELDS_CHUNK_SIZE = 1000
 
 
 class ActionType(StrEnum):
@@ -42,6 +49,7 @@ class CollapsedChange:
         self.prechange_data = {}
         self.postchange_data = {}
         self.last_change = None  # The most recent ObjectChange (for metadata)
+        self.first_change_time = None  # Time of the first ObjectChange
         self.synthetic = False  # True for UPDATEs injected by cycle breaking
         self.touched_fields = set()  # Fields altered by any individual UPDATE, even if net unchanged
 
@@ -120,6 +128,7 @@ class CollapsedChange:
     def _set_initial_data(self, change):
         """Helper to set initial pre/postchange data for first CREATE or UPDATE."""
         self.prechange_data = change.prechange_data or {}
+        self.first_change_time = change.time
         if change.postchange_data:
             self.postchange_data.update(change.postchange_data)
 
@@ -140,6 +149,8 @@ class CollapsedChange:
         )
         # Use last_change for migrate() to have the correct metadata
         dummy_change.pk = self.last_change.pk
+        # A collapsed CREATE is dated by the CREATE itself, not by a later update
+        dummy_change.time = self.first_change_time if self.final_action == ActionType.CREATE else self.last_change.time
         if self.final_action == ActionType.UPDATE:
             dummy_change.replay_fields = self.touched_fields
         return dummy_change
@@ -194,6 +205,31 @@ class SquashMergeStrategy(MergeStrategy):
                     )
                     collapsed.final_action = ActionType.SKIP
 
+    @staticmethod
+    def _refresh_private_fields(branch, collapsed_changes):
+        """
+        Take each collapsed CREATE's private (underscore-prefixed) fields from its current row in the branch. These
+        hold derived state, often kept by database triggers which log no change, so the last logged value can be stale.
+        UPDATEs replay only public fields, leaving private ones to the destination. Values derived from objects main
+        changed after the last sync stay stale until the branch is synced. (#743)
+        """
+        creates_by_model = defaultdict(dict)
+        for collapsed in collapsed_changes.values():
+            if collapsed.final_action == ActionType.CREATE:
+                creates_by_model[collapsed.model_class][collapsed.key[1]] = collapsed
+
+        for model, creates in creates_by_model.items():
+            fields = [field.name for field in model._meta.concrete_fields if field.name.startswith('_')]
+            if not fields:
+                continue
+            queryset = model._base_manager.using(branch.connection_name).only('pk', *fields)
+            pks = list(creates)
+            for i in range(0, len(pks), PRIVATE_FIELDS_CHUNK_SIZE):
+                instances = queryset.filter(pk__in=pks[i : i + PRIVATE_FIELDS_CHUNK_SIZE])
+                for row in json.loads(serializers.serialize('json', instances, fields=fields)):
+                    data = creates[row['pk']].postchange_data
+                    data.update({name: value for name, value in row['fields'].items() if name in data})
+
     def merge(self, branch, changes, request, logger, user):
         """
         Apply changes after collapsing them by object and ordering by dependencies.
@@ -203,6 +239,7 @@ class SquashMergeStrategy(MergeStrategy):
         logger.info('Collapsing ObjectChanges by object (incremental)...')
         collapsed_changes, _ = SquashMergeStrategy._collapse_changes(changes, logger)
         SquashMergeStrategy._skip_updates_missing_in_main(collapsed_changes, logger)
+        SquashMergeStrategy._refresh_private_fields(branch, collapsed_changes)
 
         # Order collapsed changes based on dependencies
         ordered_changes = SquashMergeStrategy._order_collapsed_changes(collapsed_changes, logger, operation='merge')
@@ -210,7 +247,10 @@ class SquashMergeStrategy(MergeStrategy):
         # Apply collapsed changes in order
         logger.info(f'Applying {len(ordered_changes)} collapsed changes...')
         applied_pks_by_model = {}
-        for i, collapsed in enumerate(ordered_changes, 1):
+        # Collapsing spans requests, so unique values handed between objects are freed across the whole merge
+        dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
+        releaser = UniqueValueReleaser(dummy_changes)
+        for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
 
@@ -222,12 +262,11 @@ class SquashMergeStrategy(MergeStrategy):
                 f'(from {collapsed.change_count} original changes)'
             )
 
+            releaser.release(i - 1, dummy_change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = last_change.request_id
                 request.user = user
 
-                # Create a dummy ObjectChange from the collapsed change and apply it
-                dummy_change = collapsed.generate_object_change()
                 try:
                     # A synthetic UPDATE only exists to sequence a real change; if main has
                     # already lost the object, skip it rather than fail the merge — the paired
@@ -271,7 +310,9 @@ class SquashMergeStrategy(MergeStrategy):
         # Undo collapsed changes in dependency order
         logger.info(f'Undoing {len(ordered_changes)} collapsed changes in dependency order...')
         restored_pks_by_model = {}
-        for i, collapsed in enumerate(ordered_changes, 1):
+        dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
+        releaser = UniqueValueReleaser(dummy_changes, reverse=True)
+        for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
 
@@ -282,12 +323,10 @@ class SquashMergeStrategy(MergeStrategy):
                 f'{model_class._meta.verbose_name} (ID: {collapsed.key[1]})'
             )
 
+            releaser.release(i - 1, dummy_change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = last_change.request_id
                 request.user = user
-
-                # Create a dummy ObjectChange from the collapsed change and undo it
-                dummy_change = collapsed.generate_object_change()
                 dummy_change.undo(branch, using=DEFAULT_DB_ALIAS, logger=logger)
 
             # Undoing a delete restores the object as an applied create does; undoing an update can re-terminate
