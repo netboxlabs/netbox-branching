@@ -269,7 +269,7 @@ GitHub Actions workflows in `.github/workflows/`:
   - *Lint*: Python 3.12, runs the full `pre-commit` stack (which includes `zensical build`).
   - *Test*: Matrix of Python 3.12, 3.13, 3.14 against NetBox `main` only (a pinned release would break on features gated on unreleased NetBox changes), each split into three shards that run on separate runners (`merge-squash`, `merge-iterative`, and `rest`; the module lists live in `TEST_SHARDS` in the workflow, and `rest` runs every module the other two don't claim). Each shard spins up PostgreSQL + Redis services, installs the plugin editable, loads `testing/configuration.py` via `NETBOX_CONFIGURATION` + `PYTHONPATH` (no symlink), and runs `python netbox/manage.py test <shard modules> --keepdb`. It can be pointed at another ref with a `test-against:<ref>` PR label. There is no `workflow_dispatch` trigger: running a caller-chosen ref in the default branch's context lets it write to the Actions cache (CodeQL `actions/cache-poisoning`). The Python 3.14 shards collect coverage, which the `coverage` job combines into one report. The suite is not run with `--parallel`: provisioning serialises on PostgreSQL DDL, so in-runner workers barely help.
   - *Coverage report*: combines the per-shard coverage data files and prints the report.
-- **`release.yaml`** — Driven by pushing a `v*` tag, not by publishing a GitHub release, so pre-releases follow the same automated path as final releases. Builds sdist + wheel with `python -m build`, runs `twine check`, verifies the tag against the version declared in `pyproject.toml`, `AppConfig.version` and the wheel metadata (`scripts/verify_release_tag.py`), verifies the wheel's contents (`scripts/verify_wheel_contents.py`), rebuilds a wheel from the sdist, and smoke-tests a clean `--no-deps` install whose installed tree is held to the same content checks as the wheel. Only then does it publish to PyPI using OIDC trusted publishing and attach the artifacts to the GitHub release, drafting an empty one (marked as a pre-release when PEP 440 says the version is one) if the tag doesn't already have a release. Release notes are never generated — they are written by hand. Also runs — build and verification only, no publish — on pull requests that touch packaging inputs, which catches a version bump applied to only one of the two declaration sites. A `workflow_dispatch` from a `v*` tag publishes to Test PyPI instead, as an opt-in rehearsal.
+- **`release.yaml`** — Driven by pushing a `v*` tag, not by publishing a GitHub release, so pre-releases follow the same automated path as final releases. Builds sdist + wheel with `python -m build`, runs `twine check --strict` (a warning fails the run), verifies the tag against the version declared in `pyproject.toml`, `AppConfig.version` and the wheel metadata (`scripts/verify_release_tag.py`), verifies the wheel's contents (`scripts/verify_wheel_contents.py`), rebuilds a wheel from the sdist, and smoke-tests a clean `--no-deps` install whose installed tree is held to the same content checks as the wheel. Only then does it publish to PyPI using OIDC trusted publishing and attach the artifacts to the GitHub release, drafting an empty one (marked as a pre-release when PEP 440 says the version is one) if the tag doesn't already have a release. Release notes are never generated — they are written by hand. Also runs — build and verification only, no publish — on pull requests that touch packaging inputs, which catches a version bump applied to only one of the two declaration sites. A `workflow_dispatch` from a `v*` tag publishes to Test PyPI instead, as an opt-in rehearsal.
 - **`claude-review.yml`** — Claude Code automation hook; triggers on issue/PR comments mentioning `@claude`.
 
 ## Scaffold
@@ -300,7 +300,6 @@ resolved in this repo's favour:
 | `README.md`, `COMPATIBILITY.md`, `mkdocs.yml` | Plugin-specific content and nav; the scaffold's placeholders are rejected. |
 | `pyproject.toml` `[tool.setuptools]` | Kept as-is because `scripts/verify_wheel_contents.py` asserts against this exact packaging shape. |
 | `testing/configuration.py` | Maintained by hand for this plugin's `DynamicSchemaDict` / `BranchAwareRouter` requirements. |
-| `.yamllint` | The scaffold ships the `yamllint` hook but renders no config, so this one is adapted from the scaffold's own root config. |
 | `.github/workflows/test.yml` matrix | Tests NetBox `main` only. The scaffold adds `netbox_test_min_ref` / `netbox_test_max_ref` legs, which break as soon as a feature depends on unreleased NetBox changes. Coverage runs on the `main` leg. |
 
 The scaffold's `graphql/` stub package is intentionally absent — this plugin has no GraphQL
@@ -398,7 +397,48 @@ NetBox checkout next to this repo. Don't stop at what the plugin can see.
 - **Exempt models.** Plugin models that should not be branched must be listed in `PLUGINS_CONFIG['netbox_branching']['exempt_models']`. Other plugin authors are responsible for configuring this for their own models.
 - **Migrations.** No squashing has been done; migrations are sequential (0001–0008). Write data migrations using `apps.get_model(...)` and `get_or_create` — ContentType rows may not exist at migration time.
 - **Connection cleanup.** Branch database aliases are dynamically created and not in `DATABASES.keys()`, so Django's built-in `close_old_connections()` misses them. `close_old_branch_connections()` in `utilities.py` is connected to `request_started`/`request_finished` signals to plug this leak (see issue #358).
-- **Linting.** All tool config lives in `pyproject.toml`; there is deliberately no `ruff.toml`. Ruff runs with `preview = true`, line length 120, single quotes, LF endings, and the scaffold's rule set (pycodestyle, pyflakes, isort, pyupgrade, comprehensions, return, simplify, pathlib, bugbear and logging subsets). Ignored: `F403`, `F405`, `RET504`, `SIM102`, `SIM114`, `UP032`. NetBox core apps and `netbox_branching` are both treated as first-party for import sorting. Run everything with `pre-commit run --all-files` rather than invoking the tools individually.
+- **Linting.** All tool config lives in `pyproject.toml` except yamllint's (`.yamllint`); there is deliberately no `ruff.toml`. Ruff runs with `preview = true`, line length 120, single quotes, LF endings, and the scaffold's rule set (pycodestyle, pyflakes, isort, pyupgrade, comprehensions, return, simplify, pathlib, bugbear and logging subsets). Ignored: `F403`, `F405`, `RET504`, `SIM102`, `SIM114`, `UP032`. NetBox core apps and `netbox_branching` are both treated as first-party for import sorting. Run everything with `pre-commit run --all-files` rather than invoking the tools individually.
+- **Generated files.** Deleting or renaming a file that Copier generated stops its scaffold updates. To take one back, see
+  [Taking back a declined file](https://github.com/netboxlabs/netbox-plugin-scaffold/blob/main/docs/maintainer-guide.md#taking-back-a-declined-file).
+
+## Branch and PR Conventions
+
+- Branch naming for issue-linked changes: `<issue-number>-short-description` (for example `1234-cleared-fields`).
+- Ask the user for the issue number when it is not given. Never pick one yourself.
+
+### PR descriptions
+
+Follow [the PR template](./.github/pull_request_template.md). Summarize what changes and the resulting behavior, usually
+in one or two short paragraphs. Include only the context needed to understand the change, and leave the full problem
+statement in the linked issue. Avoid repeating the issue, narrating the diff, or listing every test. Include design
+decisions, compatibility notes, and meaningful validation results where they help reviewers.
+
+### Commit messages and PR titles
+
+For issue-linked changes, follow the traditional [Git commit-message guidelines](https://cbea.ms/git-commit/) with
+NetBox's issue-prefixed subject format:
+
+- Use `Fixes #<issue-id>: <summary>` for bug fixes and `Closes #<issue-id>: <summary>` for all other issue types, such
+  as features, housekeeping, and documentation. Use the same wording for the PR title and final commit subject (PRs are
+  squash-merged, so the title becomes the commit subject).
+- Write the summary in the imperative, starting with a capital letter and without a trailing period. It should work as
+  a release note entry. Aim for about 50 characters for the whole subject, including the issue prefix, while keeping
+  the meaning clear.
+- When a body is needed, separate it from the subject with a blank line. Briefly explain what changes and why, rather
+  than walking through the implementation. Wrap prose at 72 characters.
+- Omit a duplicate `Fixes` or `Closes` reference from the commit footer. Keep the required `Closes: #<issue-id>` line in
+  the PR description.
+- When applicable, add a `Co-authored-by: Name <email>` trailer for each co-author, using their preferred attribution
+  details. Separate the trailer block from the body with a blank line.
+
+For example:
+
+```text
+Fixes #1234: Keep cleared fields empty on refresh
+
+Refreshing an edit form restored the saved value of any field the user
+had cleared, discarding that edit. Cleared fields now stay empty.
+```
 
 ## Troubleshooting
 

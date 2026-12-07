@@ -12,7 +12,7 @@ commit messages.
    two must agree; the release workflow fails the build if they don't, on release PRs as
    well as on the tag. Resolve the `pyproject.toml` conflict by keeping the
    `netboxlabs-netbox-branching` name with the new version, and keep this repo's
-   `README.md`.
+   `README.md`. PyPI rejects local versions such as `1.2.3+local`.
 
 2. **Update the change log.** Add the release's entries to `docs/releases.md`.
 
@@ -22,7 +22,7 @@ commit messages.
    git tag v1.2.3 && git push origin v1.2.3
    ```
 
-   The workflow builds an sdist and wheel, runs `twine check`, verifies the tag against
+   The workflow builds an sdist and wheel, runs `twine check --strict`, verifies the tag against
    `pyproject.toml`, `AppConfig.version` and the wheel metadata
    (`scripts/verify_release_tag.py`), verifies the wheel ships templates and migrations
    but not tests or bytecode (`scripts/verify_wheel_contents.py`), rebuilds a wheel from

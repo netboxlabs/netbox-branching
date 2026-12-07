@@ -1,7 +1,7 @@
 ---
 # Default pre-commit configuration for NetBox Labs plugins.
 # Generated from netbox-plugin-scaffold.
-# Tool-level config lives in pyproject.toml.
+# Tool-level config lives in pyproject.toml, except yamllint (.yamllint).
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

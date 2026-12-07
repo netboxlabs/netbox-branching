@@ -185,7 +185,7 @@ requires and migration handling.
 
 A PR is reviewed only if:
 
-- It **links to an accepted, assigned issue** with `Fixes: #NNN` in the
+- It **links to an accepted, assigned issue** with `Closes: #NNN` in the
   PR description.
 - It **adds tests** where applicable.
 - It **updates docs** for user-facing changes.
@@ -193,18 +193,81 @@ A PR is reviewed only if:
 - It **does not** bump versions or edit the changelog. Maintainers
   handle release bookkeeping (see
   [`docs/development/releasing.md`](https://github.com/netboxlabs/netbox-branching/blob/main/docs/development/releasing.md)).
-- **PR title follows the repo convention:** `Fixes #NNN: <summary>` for bugs,
-  `Closes #NNN: <summary>` for features.
+- Its **title and commit messages** follow the
+  [conventions below](#commit-messages-and-pr-titles).
 
-### Branching and commits
+### Branching
 
-- Use clear, focused branches like `fix-<short-description>` or
-  `feat-<short-description>`.
-- PRs are squash-merged, so the PR title becomes the commit message on the
-  default branch (e.g. `Fixes #732: Skip tables missing from main when
-  provisioning a branch`).
+- Name each branch after its issue, followed by two or three words that
+  describe the work, for example `1234-cleared-fields`.
 - Keep PRs small and focused. Large refactors should be discussed first
   in an issue.
+
+### Commit messages and PR titles
+
+For issue-linked changes, use one of these subject formats:
+
+- `Fixes #<issue-id>: <summary>` for bug fixes.
+- `Closes #<issue-id>: <summary>` for all other issue types, such as
+  features, housekeeping, and documentation.
+
+GitHub closes the referenced issue automatically once the commit is
+merged into the default branch. PRs are squash-merged, so the PR title
+becomes the commit subject on the default branch.
+
+Use the same wording for the PR title and final commit subject. Write the
+summary in the imperative (e.g. "Keep cleared fields empty on refresh"),
+starting with a capital letter and without a trailing period. It should
+describe the change clearly enough to serve as a release note entry. Aim
+for about 50 characters for the whole subject, including the issue
+prefix, while keeping the meaning clear.
+
+When a body is needed, separate it from the subject with a blank line.
+Briefly explain what changes and why, rather than walking through the
+implementation, and wrap prose at 72 characters. For example:
+
+```text
+Fixes #1234: Keep cleared fields empty on refresh
+
+Refreshing an edit form restored the saved value of any field the user
+had cleared, discarding that edit. Cleared fields now stay empty.
+```
+
+The issue reference in the subject is sufficient, so omit a duplicate
+`Fixes` or `Closes` reference from the commit footer. When applicable,
+add a `Co-authored-by: Name <email>` trailer for each co-author, using
+their preferred attribution details. Separate the trailer block from the
+body with a blank line.
+
+These conventions follow the traditional
+[Git commit-message guidelines](https://cbea.ms/git-commit/) with
+NetBox's issue-prefixed subject format.
+
+### Pull request descriptions
+
+Use the
+[PR template](https://github.com/netboxlabs/netbox-branching/blob/main/.github/pull_request_template.md),
+including its `Closes: #<issue-id>` line even when the issue is
+referenced in the title.
+
+Briefly explain what the PR changes and the resulting behavior, usually
+in one or two short paragraphs. Include only the context needed to
+understand the change, and leave the full problem statement in the
+linked issue. Avoid repeating the issue, narrating the diff, or listing
+every test. Include design decisions, compatibility notes, and
+meaningful validation results where they help reviewers.
+
+For example:
+
+```markdown
+### Closes: #1234
+
+Keeps cleared fields empty when an edit form refreshes, so saved values
+are no longer restored.
+```
+
+Read through the description before submitting and check that it
+accurately describes your changes.
 
 ### Target branch
 
