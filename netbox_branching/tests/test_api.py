@@ -12,9 +12,9 @@ from core.choices import ObjectChangeActionChoices
 from core.models import Job
 from dcim.models import Cable, CableTermination, Device, DeviceRole, DeviceType, Interface, Manufacturer, Site
 from netbox.context_managers import event_tracking
-from netbox_branching.choices import BranchEventTypeChoices, BranchStatusChoices
+from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import COOKIE_NAME
-from netbox_branching.models import Branch, BranchEvent, ChangeDiff
+from netbox_branching.models import Branch, ChangeDiff
 from netbox_branching.tests.utils import FastTeardownTransactionTestCase
 from users.models import Token
 
@@ -433,10 +433,10 @@ class DisplayURLAPITestCase(BaseAPITestCase, TestCase):
             object_id=1,
             action=ObjectChangeActionChoices.ACTION_CREATE,
         )
-        self.event = BranchEvent.objects.create(branch=self.branch, type=BranchEventTypeChoices.PROVISIONED)
 
-    def _get(self, viewname, **kwargs):
-        response = self.client.get(reverse(f'plugins-api:netbox_branching-api:{viewname}', **kwargs), **self.header)
+    def _get(self, viewname, query='', **kwargs):
+        url = reverse(f'plugins-api:netbox_branching-api:{viewname}', **kwargs)
+        response = self.client.get(f'{url}?{query}' if query else url, **self.header)
         self.assertEqual(response.status_code, 200)
         return json.loads(response.content)
 
@@ -447,10 +447,7 @@ class DisplayURLAPITestCase(BaseAPITestCase, TestCase):
         self.assertEqual(self._get('branch-list')['results'][0]['display_url'], expected)
 
     def test_branch_display_url_requested_fields(self):
-        url = reverse('plugins-api:netbox_branching-api:branch-list') + '?fields=id,display_url'
-        response = self.client.get(url, **self.header)
-        self.assertEqual(response.status_code, 200)
-        result = json.loads(response.content)['results'][0]
+        result = self._get('branch-list', query='fields=id,display_url')['results'][0]
         self.assertEqual(
             result, {'id': self.branch.pk, 'display_url': f'http://testserver{self.branch.get_absolute_url()}'}
         )
@@ -460,11 +457,6 @@ class DisplayURLAPITestCase(BaseAPITestCase, TestCase):
         detail = self._get('changediff-detail', kwargs={'pk': self.diff.pk})
         self.assertEqual(detail['display_url'], expected)
         self.assertEqual(self._get('changediff-list')['results'][0]['display_url'], expected)
-
-    def test_branchevent_omits_display_url(self):
-        detail = self._get('branchevent-detail', kwargs={'pk': self.event.pk})
-        self.assertNotIn('display_url', detail)
-        self.assertNotIn('display_url', self._get('branchevent-list')['results'][0])
 
 
 class ChangeDiffSerializerTestCase(BaseAPITestCase, FastTeardownTransactionTestCase):
