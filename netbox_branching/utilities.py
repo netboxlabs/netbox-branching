@@ -70,6 +70,7 @@ __all__ = (
     'get_tables_to_replicate',
     'is_api_request',
     'is_job_abandoned',
+    'is_removed_change_logged_model',
     'is_removed_model',
     'record_applied_change',
     'register_branching_resolver',
@@ -261,6 +262,18 @@ def is_removed_model(model):
     return False
 
 
+def is_removed_change_logged_model(model):
+    """
+    Return True if the given model was removed from the code (see is_removed_model()) and carried the change logging
+    fields (created & last_updated) of ChangeLoggingMixin, whose abstract base historical models do not retain.
+    """
+    if not is_removed_model(model):
+        return False
+    fields = {f.name: f for f in model._meta.concrete_fields}
+    created, last_updated = fields.get('created'), fields.get('last_updated')
+    return bool(getattr(created, 'auto_now_add', False) and getattr(last_updated, 'auto_now', False))
+
+
 def supports_branching(model):
     """
     Returns True if branching is supported for the given model; otherwise False.
@@ -300,9 +313,8 @@ def supports_branching(model):
         except LookupError:
             resolved_model = model
 
-        # Exclude models which do not support change logging. A model removed from the code exists only within
-        # migrations, so its table and queries stay in the branch schema being migrated.
-        if not issubclass(resolved_model, ChangeLoggingMixin) and not is_removed_model(model):
+        # Exclude models which do not support change logging. A removed model is judged by its historical fields.
+        if not issubclass(resolved_model, ChangeLoggingMixin) and not is_removed_change_logged_model(model):
             return False
 
     # TODO: Make this more efficient
