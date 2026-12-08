@@ -331,22 +331,27 @@ resolved in this repo's favour:
 
 | Surface | Why it diverges |
 |---|---|
-| `.github/workflows/release.yaml` | The scaffold publishes to internal CodeArtifact. This plugin publishes to public PyPI via OIDC trusted publishing, with the tag/wheel verification in `scripts/`. Reject the scaffold's `release.yml` outright; keep the `.yaml` name, which the PyPI trusted publisher is registered against. |
-| `docs/development/releasing.md` | Documents the PyPI flow above, not CodeArtifact. |
+| `.github/workflows/release.yaml` | Publishes on a `v*` tag push rather than a published GitHub release, runs the `scripts/` tag and wheel checks, rehearses on Test PyPI from a tag, and drafts the GitHub release when the tag has none. Keep the `.yaml` name, which the PyPI trusted publisher is registered against; reject the scaffold's `release.yml`. |
+| `docs/development/releasing.md` | Documents the `release.yaml` flow above. |
+| `.github/workflows/test.yml` | Tests NetBox `main` only (the scaffold's `netbox_test_min_ref` / `netbox_test_max_ref` legs break as soon as a feature depends on unreleased NetBox changes), splits each Python version into shards, caches the test database, takes a `test-against:<ref>` PR label, pins PostgreSQL, checks out with `persist-credentials: false`, and combines coverage in a separate job. |
 | `pyproject.toml` `[project].name` | Must stay `netboxlabs-netbox-branching`; the scaffold derives it from `repo_slug`. |
-| `netbox_branching/__init__.py` | Keeps the scaffold's header and `AppConfig` attributes through `max_version`, which Copier updates; everything after them is hand-maintained. |
-| `README.md`, `COMPATIBILITY.md`, `mkdocs.yml` | Plugin-specific content and nav; the scaffold's placeholders are rejected. `README.md` keeps the scaffold's Support and License sections. |
 | `pyproject.toml` `[tool.setuptools]` | Kept as-is because `scripts/verify_wheel_contents.py` asserts against this exact packaging shape. |
 | `pyproject.toml` `[tool.check-manifest]` | Also ignores `docs/using-branches/`, `docs/media/`, `scripts/` and `.github/workflows/*.yaml` (for `release.yaml`), none of which the scaffold has. |
 | `pyproject.toml` `[tool.codespell]` | Ignores `ot`, the conventional loop variable for a NetBox `ObjectType`. |
-| `pyproject.toml` `[tool.coverage.run]` | Drops the scaffold's `multiprocessing` / `parallel` settings; the suite never runs with `--parallel` (see CI/CD). |
+| `pyproject.toml` `[tool.coverage.run]` | Omits the scaffold's `concurrency`, `parallel` and `sigterm` settings; the suite never runs with `--parallel` (see CI/CD). |
 | `pyproject.toml` `[tool.djlint]` | Also ignores `H021`, `T002` and `T003`, matching NetBox core's template style. |
+| `netbox_branching/__init__.py` | Keeps the scaffold's header and `AppConfig` attributes through `max_version`, which Copier updates; everything after them is hand-maintained. |
 | `testing/configuration.py` | Wraps `DATABASES` in `DynamicSchemaDict` and adds `BranchAwareRouter`, which branching requires. |
-| `.github/workflows/test.yml` matrix | Tests NetBox `main` only. The scaffold adds `netbox_test_min_ref` / `netbox_test_max_ref` legs, which break as soon as a feature depends on unreleased NetBox changes. Coverage runs on the `main` leg. |
+| `README.md` | Plugin-specific content; keeps the scaffold's Support and License sections. |
+| `AGENTS.md`, `COMPATIBILITY.md`, `docs/index.md`, `docs/configuration.md` | Plugin-specific content; the scaffold's placeholders are rejected. |
+| `docs/features.md`, `docs/quickstart.md` | Intentionally omitted; the plugin's own pages cover them. |
+| `mkdocs.yml` | Plugin nav, plus its own theme features, palette, emoji and Mermaid settings. |
+| `CONTRIBUTING.md` | Runs the tests with `--keepdb`, points to the `DynamicSchemaDict` / `BranchAwareRouter` settings, and notes that PRs are squash-merged. |
+| `.gitignore` | Also ignores `sdist-wheel/` (release workflow output) and local agent state. |
+| `.pre-commit-config.yaml` | Excludes `tests/utils.py` from the test-naming hook and adds the Zensical build hook. |
 
-The scaffold's `graphql/` stub package is intentionally absent — this plugin has no GraphQL
-surface. A `copier update` will offer to add it; decline. The `ui/` package is maintained by hand
-(see below), so reject the scaffold's stub for it too.
+The scaffold's `graphql/` package is intentionally omitted; this plugin has no GraphQL surface. The `ui/` package is
+maintained by hand (see below), so reject the scaffold's stub for it too.
 
 ## Common Tasks
 
