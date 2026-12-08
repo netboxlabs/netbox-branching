@@ -13,6 +13,8 @@ surface as confusing routing errors. The tests here pin down the contracts of
 each primitive in isolation so regressions can be diagnosed quickly.
 """
 
+from django.db import connections, migrations, models
+from django.db.migrations.state import ProjectState
 from django.test import TestCase, override_settings
 
 from dcim.models import Site
@@ -22,6 +24,7 @@ from netbox_branching.models import Branch
 from netbox_branching.utilities import (
     DynamicSchemaDict,
     _get_tracked_branch_aliases,
+    activate_branch,
     close_old_branch_connections,
     track_branch_connection,
 )
@@ -211,3 +214,60 @@ class BranchConnectionTrackingTestCase(TestCase):
         finally:
             _get_tracked_branch_aliases().clear()
             _get_tracked_branch_aliases().update(saved)
+
+
+class RemovedModelMigrationTestCase(TestCase):
+    """
+    A model created and later deleted within an app's migration history is absent from the live
+    registry and has no ObjectType. Migrating a branch must create, use and drop its table in the
+    branch schema, just as on main.
+    """
+
+    def setUp(self):
+        self.branch = Branch(name='Removed Model Branch')
+        self.connection = connections[self.branch.connection_name]
+        self.addCleanup(self.connection.close)
+        # The branch connection sits outside the test transaction, so drop the schema explicitly
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'CREATE SCHEMA "{self.branch.schema_name}"')
+        self.addCleanup(self._drop_schema)
+
+    def _drop_schema(self):
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'DROP SCHEMA IF EXISTS "{self.branch.schema_name}" CASCADE')
+
+    def test_removed_model_lives_in_branch_schema(self):
+        schema = self.branch.schema_name
+        seen = {}
+
+        def copy_rows(apps, schema_editor):
+            model = apps.get_model('dcim', 'TransientModel')
+            model.objects.create(name='Row 1')
+            seen['db'] = model.objects.db
+            with self.connection.cursor() as cursor:
+                cursor.execute(f'SELECT name FROM "{schema}".dcim_transientmodel')
+                seen['rows'] = cursor.fetchall()
+
+        migration = migrations.Migration('9999_transient', 'dcim')
+        migration.operations = [
+            migrations.CreateModel(
+                name='TransientModel',
+                fields=[
+                    ('id', models.BigAutoField(primary_key=True)),
+                    ('created', models.DateTimeField(auto_now_add=True, null=True)),
+                    ('last_updated', models.DateTimeField(auto_now=True, null=True)),
+                    ('name', models.CharField(max_length=100)),
+                ],
+            ),
+            migrations.RunPython(copy_rows, migrations.RunPython.noop),
+            migrations.DeleteModel(name='TransientModel'),
+        ]
+
+        with activate_branch(self.branch), self.connection.schema_editor() as schema_editor:
+            migration.apply(ProjectState(), schema_editor)
+
+        self.assertEqual(seen['db'], self.branch.connection_name)
+        self.assertEqual(seen['rows'], [('Row 1',)])
+        with self.connection.cursor() as cursor:
+            cursor.execute('SELECT to_regclass(%s)', [f'"{schema}".dcim_transientmodel'])
+            self.assertIsNone(cursor.fetchone()[0])

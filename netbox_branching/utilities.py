@@ -70,6 +70,7 @@ __all__ = (
     'get_tables_to_replicate',
     'is_api_request',
     'is_job_abandoned',
+    'is_removed_model',
     'record_applied_change',
     'register_branching_resolver',
     'register_objectchange_field_migrator',
@@ -244,6 +245,22 @@ def register_branching_resolver(resolver):
     _branching_resolvers.append(resolver)
 
 
+def is_removed_model(model):
+    """
+    Return True if the given model is a historical (migration state) model with no counterpart in the live app registry.
+    """
+    from django.apps import apps as live_apps
+
+    # ModelState.render() sets this module on every historical model
+    if model.__module__ != '__fake__':
+        return False
+    try:
+        live_apps.get_model(model._meta.app_label, model._meta.model_name)
+    except LookupError:
+        return True
+    return False
+
+
 def supports_branching(model):
     """
     Returns True if branching is supported for the given model; otherwise False.
@@ -283,8 +300,9 @@ def supports_branching(model):
         except LookupError:
             resolved_model = model
 
-        # Exclude models which do not support change logging
-        if not issubclass(resolved_model, ChangeLoggingMixin):
+        # Exclude models which do not support change logging. A model removed from the code exists only within
+        # migrations, so its table and queries stay in the branch schema being migrated.
+        if not issubclass(resolved_model, ChangeLoggingMixin) and not is_removed_model(model):
             return False
 
     # TODO: Make this more efficient

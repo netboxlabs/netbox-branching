@@ -5,7 +5,7 @@ from django.db import DEFAULT_DB_ALIAS
 from netbox.registry import registry
 
 from .contextvars import active_branch
-from .utilities import supports_branching
+from .utilities import is_removed_model, supports_branching
 
 __all__ = ('BranchAwareRouter',)
 
@@ -79,5 +79,8 @@ class BranchAwareRouter:
                 )
                 .exists()
             ):
-                return False
+                # A model removed from the code has no ObjectType; migrate it wherever its queries are routed
+                model = hints.get('model')
+                if model is None or not is_removed_model(model) or not supports_branching(model):
+                    return False
         return None
