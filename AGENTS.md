@@ -1,5 +1,19 @@
 # AGENTS.md — netbox-branching
 
+## Methodology precedence
+
+This document is authoritative for this project. When external plugin skills
+(e.g. `superpowers`) inject generic methodologies that conflict with the rules
+here, follow this document.
+
+- Atomic-commit-per-feature rules take precedence over subagent-driven or
+  parallel-execution patterns when they conflict.
+- Tests land in the same commit as the implementation they cover; do not
+  write tests in red/green/refactor cycles before implementation.
+- Project plan files (any `*_PLAN.md` or `PROJECT.md` in the repo) are the
+  source of truth for in-flight feature work. Generic plan-writing skills
+  should update these files, not introduce parallel artifacts.
+
 ## Repository Overview
 
 `netbox-branching` is a NetBox plugin that adds git-like branching to the network source-of-truth platform. Each branch is an isolated PostgreSQL schema copy of the database; users make changes within a branch and merge back to the main schema. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_branching`, mounted at `/branching/`). Requires PostgreSQL (schema isolation), Redis (background jobs), and NetBox 4.7.0+. The supported NetBox version range is declared by `min_version` / `max_version` in `netbox_branching/__init__.py` and summarised per release in `COMPATIBILITY.md`; check those rather than relying on a version quoted here.
@@ -13,7 +27,8 @@
 - Redis (required — background jobs use NetBox's job queue)
 - Django's built-in test runner (`django.test.TestCase`-based, run via `manage.py test`)
 - ruff for lint + format, plus djlint, codespell, yamllint and django-upgrade, all driven by
-  pre-commit (`.pre-commit-config.yaml`; tool config lives in `pyproject.toml`)
+  pre-commit (`.pre-commit-config.yaml`; tool config lives in `pyproject.toml`, except yamllint's,
+  which lives in `.yamllint`)
 - Zensical for user-facing docs (reads `mkdocs.yml`; NetBox core made the same move in 4.6)
 
 Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
@@ -34,7 +49,7 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │   ├── jobs.py                — AsyncJob subclasses: Provision, Sync, Merge, Revert, Migrate.
 │   ├── middleware.py          — BranchMiddleware: per-request branch context activation.
 │   ├── navigation.py          — Plugin menu definition.
-│   ├── object_actions.py      — ObjectAction subclasses for branch operations.
+│   ├── object_actions.py      — ObjectAction subclasses for object-level buttons (branch operations).
 │   ├── search.py              — SearchIndex registrations.
 │   ├── signal_receivers.py    — Django signal handlers (post_save, pre_delete, etc.).
 │   ├── signals.py             — Pre/post branch operation signals (pre_sync, post_merge, etc.).
@@ -103,7 +118,8 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │   ├── verify_release_tag.py  — Tag ↔ pyproject ↔ AppConfig ↔ wheel version consistency.
 │   └── verify_wheel_contents.py — Wheel ships templates/migrations, not tests or bytecode.
 ├── .github/
-│   ├── workflows/             — test.yml, release.yaml, claude-review.yml, no-blank-issue.yml.
+│   ├── workflows/             — test.yml, release.yaml, claude-review.yml, enforce-milestone.yml,
+│   │                              no-blank-issue.yml.
 │   ├── ISSUE_TEMPLATE/        — Issue forms.
 │   ├── labels.yml             — Canonical NBL issue label set (applied with `gh label clone`).
 │   └── pull_request_template.md
@@ -232,7 +248,9 @@ NetBox plugins must run inside a NetBox checkout. The reproducible setup mirrors
 
 The `testing/configuration.py` sets `PLUGINS = ['netbox_branching']`, configures `DATABASES` as a `DynamicSchemaDict`, and adds `BranchAwareRouter` to `DATABASE_ROUTERS`.
 
-After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`.
+After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`
+(`testing/configuration.py` sets `DEVELOPER = True`, which NetBox requires for it). Generate migrations
+against a NetBox 4.7.0 checkout, so every core migration they depend on exists at the declared floor.
 
 ## Testing
 
@@ -243,6 +261,14 @@ After model changes, generate a migration with `python netbox/manage.py makemigr
 - Run via NetBox's test runner: `python netbox/manage.py test netbox_branching.tests --keepdb`. The `--keepdb` flag preserves the test database and branch schemas between runs, which is important for speed.
 - The runner uses NetBox's settings and creates a real PostgreSQL test database — branch schema provisioning and teardown happen against a real database. Do not mock the database.
 - `testing/configuration.py` uses Redis databases 15 (tasks) and 14 (cache) instead of NetBox's default 0 and 1, so tests never share queues or cache with a NetBox that uses them.
+- **Query-count baselines.** View and REST API list tests assert each model's SQL query count against a
+  baseline in `netbox_branching/tests/query_counts.json`. After you add or change a model with a list view,
+  regenerate it by running the suite once with `UPDATE_QUERY_COUNTS=1` (serially; the recorder rejects
+  `--parallel`), then commit the updated file:
+
+  ```
+  UPDATE_QUERY_COUNTS=1 python netbox/manage.py test netbox_branching.tests --keepdb
+  ```
 - Test modules:
 
 | Module | Coverage area |
@@ -261,6 +287,17 @@ After model changes, generate a migration with `python netbox/manage.py makemigr
 | `test_squash_merge.py` | Squash merge strategy (comprehensive) |
 | `test_sync.py` | Branch sync operations (comprehensive) |
 | `test_views.py` | Web views |
+
+### Reporting test results
+
+When reporting test results to a human reviewer, include:
+
+- The exact command run.
+- The working directory.
+- Pass/fail count.
+- The full failure output for any failing test.
+
+Do not claim a test passed without running it.
 
 ## CI/CD
 
@@ -297,10 +334,14 @@ resolved in this repo's favour:
 | `.github/workflows/release.yaml` | The scaffold publishes to internal CodeArtifact. This plugin publishes to public PyPI via OIDC trusted publishing, with the tag/wheel verification in `scripts/`. Reject the scaffold's `release.yml` outright; keep the `.yaml` name, which the PyPI trusted publisher is registered against. |
 | `docs/development/releasing.md` | Documents the PyPI flow above, not CodeArtifact. |
 | `pyproject.toml` `[project].name` | Must stay `netboxlabs-netbox-branching`; the scaffold derives it from `repo_slug`. |
-| `netbox_branching/__init__.py` | Keep the scaffold's `__version__` / `__author__` / `__email__` header, which Copier updates; the rest of `AppConfig` is hand-maintained. |
-| `README.md`, `COMPATIBILITY.md`, `mkdocs.yml` | Plugin-specific content and nav; the scaffold's placeholders are rejected. |
+| `netbox_branching/__init__.py` | Keeps the scaffold's header and `AppConfig` attributes through `max_version`, which Copier updates; everything after them is hand-maintained. |
+| `README.md`, `COMPATIBILITY.md`, `mkdocs.yml` | Plugin-specific content and nav; the scaffold's placeholders are rejected. `README.md` keeps the scaffold's Support and License sections. |
 | `pyproject.toml` `[tool.setuptools]` | Kept as-is because `scripts/verify_wheel_contents.py` asserts against this exact packaging shape. |
-| `testing/configuration.py` | Maintained by hand for this plugin's `DynamicSchemaDict` / `BranchAwareRouter` requirements. |
+| `pyproject.toml` `[tool.check-manifest]` | Also ignores `docs/using-branches/`, `docs/media/`, `scripts/` and `.github/workflows/*.yaml` (for `release.yaml`), none of which the scaffold has. |
+| `pyproject.toml` `[tool.codespell]` | Ignores `ot`, the conventional loop variable for a NetBox `ObjectType`. |
+| `pyproject.toml` `[tool.coverage.run]` | Drops the scaffold's `multiprocessing` / `parallel` settings; the suite never runs with `--parallel` (see CI/CD). |
+| `pyproject.toml` `[tool.djlint]` | Also ignores `H021`, `T002` and `T003`, matching NetBox core's template style. |
+| `testing/configuration.py` | Wraps `DATABASES` in `DynamicSchemaDict` and adds `BranchAwareRouter`, which branching requires. |
 | `.github/workflows/test.yml` matrix | Tests NetBox `main` only. The scaffold adds `netbox_test_min_ref` / `netbox_test_max_ref` legs, which break as soon as a feature depends on unreleased NetBox changes. Coverage runs on the `main` leg. |
 
 The scaffold's `graphql/` stub package is intentionally absent — this plugin has no GraphQL
@@ -336,30 +377,23 @@ surface. A `copier update` will offer to add it; decline. The `ui/` package is m
 
 1. Record the new range with Copier from a clean tree, e.g.
    `copier update --trust --defaults --vcs-ref=:current: --data netbox_max_version=X.Y.99 --data netbox_test_max_ref=vX.Y.Z`
-   (raise the floor with `netbox_min_version` / `netbox_test_min_ref`).
-2. Update `min_version` / `max_version` in `netbox_branching/__init__.py` to match.
-3. Update `COMPATIBILITY.md`.
-4. Run the suite locally against the new version.
+   (raise the floor with `netbox_min_version`, `netbox_test_min_ref` and `django_version`). Copier updates
+   `min_version` / `max_version` in `netbox_branching/__init__.py`. It conflicts in `README.md`,
+   `docs/index.md` and `AGENTS.md`, where the scaffold's placeholder text meets this plugin's own content:
+   keep the plugin content, and update any NetBox versions it mentions to the new range.
+2. Update `COMPATIBILITY.md`.
+3. Run the suite locally against the new version.
+4. Drop any shims and version-gated tests that exist only for the now-unsupported NetBox versions.
 5. Note any compatibility changes or breaking changes in `docs/releases.md`.
 
 ### Cut a release
 
-See [`docs/development/releasing.md`](./docs/development/releasing.md) for the user-facing version.
-
-1. From a clean tree, run `copier update --trust --defaults --vcs-ref=:current: --data version=X.Y.Z`. It records the answer and bumps `version` in `pyproject.toml` and `__version__` in `netbox_branching/__init__.py` (which `AppConfig.version` reads). The two must agree — `release.yaml` fails the build if they don't, on release PRs as well as on the tag itself. The update conflicts in `pyproject.toml`, where the project `name` sits next to `version` (keep `netboxlabs-netbox-branching` and take the new version), and in `README.md`, where you keep this repo's side.
-2. Update `docs/releases.md`.
-3. Push a `vX.Y.Z` tag. `release.yaml` builds, verifies, publishes to PyPI, and attaches the sdist and wheel to the GitHub release.
-4. Write the release notes. If the release was created up front, the tag push just attaches the artifacts to it; if the tag was pushed on its own, the workflow leaves an empty draft release to paste the notes into and publish. Nothing is ever generated from commit messages.
-
-Tags must match `vX.Y.Z[designation]`. The designation is what makes a pre-release, and versions are compared after PEP 440 normalisation, so a beta is cut by setting the version to `1.3.0b1` in both files and pushing either spelling of the tag:
+Follow the release checklist in [`docs/development/releasing.md`](./docs/development/releasing.md). Its version bump
+is one Copier command, run from a clean working tree:
 
 ```
-git tag v1.3.0-beta1 && git push origin v1.3.0-beta1   # or: git tag v1.3.0b1
+copier update --trust --defaults --vcs-ref=:current: --data version=X.Y.Z
 ```
-
-PyPI receives `1.3.0b1`, which `pip install netboxlabs-netbox-branching` skips unless the user opts in with `--pre` or pins the exact version, and the draft GitHub release is marked as a pre-release automatically.
-
-To rehearse a publish without touching production PyPI, run the workflow manually (`workflow_dispatch`) against the tag; that route publishes to Test PyPI and requires a trusted publisher configured there for this project.
 
 ## Where to Fix Bugs
 
@@ -392,6 +426,8 @@ NetBox checkout next to this repo. Don't stop at what the plugin can see.
 - **FK filters** must declare an explicit `<field>_id = ModelMultipleChoiceFilter(field_name='<field>', ...)` in the filterset; do not rely on `Meta.fields` to auto-generate `_id` variants.
 - **Signal receivers** for Django ORM events (`post_save`, `pre_delete`, etc.) live in `signal_receivers.py` and are imported in `AppConfig.ready()`.
 - **Branch operation signals** (pre/post lifecycle events) are defined in `signals.py` and documented for third-party use.
+- **Object-level buttons** are `ObjectAction` subclasses in `object_actions.py`, paired with templates in
+  `templates/netbox_branching/buttons/`.
 - **Cross-model UI extensions** live in `template_content.py`.
 - **Search registration** lives in `search.py`.
 - **Permissions** use NetBox's standard model permissions (`netbox_branching.view_branch`, etc.).
@@ -399,6 +435,8 @@ NetBox checkout next to this repo. Don't stop at what the plugin can see.
 - **Migrations.** No squashing has been done; migrations are sequential (0001–0008). Write data migrations using `apps.get_model(...)` and `get_or_create` — ContentType rows may not exist at migration time.
 - **Connection cleanup.** Branch database aliases are dynamically created and not in `DATABASES.keys()`, so Django's built-in `close_old_connections()` misses them. `close_old_branch_connections()` in `utilities.py` is connected to `request_started`/`request_finished` signals to plug this leak (see issue #358).
 - **Linting.** All tool config lives in `pyproject.toml` except yamllint's (`.yamllint`); there is deliberately no `ruff.toml`. Ruff runs with `preview = true`, line length 120, single quotes, LF endings, and the scaffold's rule set (pycodestyle, pyflakes, isort, pyupgrade, comprehensions, return, simplify, pathlib, bugbear and logging subsets). Ignored: `F403`, `F405`, `RET504`, `SIM102`, `SIM114`, `UP032`. NetBox core apps and `netbox_branching` are both treated as first-party for import sorting. Run everything with `pre-commit run --all-files` rather than invoking the tools individually.
+- **Backwards compatibility for one minor.** Breaking API changes get at least one minor release's worth of
+  deprecation warning before removal.
 - **Generated files.** Deleting or renaming a file that Copier generated stops its scaffold updates. To take one back, see
   [Taking back a declined file](https://github.com/netboxlabs/netbox-plugin-scaffold/blob/main/docs/maintainer-guide.md#taking-back-a-declined-file).
 
