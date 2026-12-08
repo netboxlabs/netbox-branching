@@ -26,6 +26,7 @@ from netbox_branching.utilities import (
     _get_tracked_branch_aliases,
     activate_branch,
     close_old_branch_connections,
+    creating_removed_models,
     track_branch_connection,
 )
 
@@ -242,17 +243,20 @@ class RemovedModelMigrationTestCase(TestCase):
             return cursor.fetchone()[0] is not None
 
     @staticmethod
-    def _removed_model_state(name, change_logged):
+    def _removed_model_state(name):
         """Return a ProjectState holding a dcim model absent from the live registry."""
         fields = [('id', models.BigAutoField(primary_key=True)), ('name', models.CharField(max_length=100))]
-        if change_logged:
-            fields += [
-                ('created', models.DateTimeField(auto_now_add=True, null=True)),
-                ('last_updated', models.DateTimeField(auto_now=True, null=True)),
-            ]
         state = ProjectState()
         migrations.CreateModel(name=name, fields=fields).state_forwards('dcim', state)
         return state
+
+    def _apply(self, migration, state):
+        with (
+            activate_branch(self.branch),
+            creating_removed_models([migration]),
+            self.connection.schema_editor() as schema_editor,
+        ):
+            migration.apply(state, schema_editor)
 
     def test_removed_model_lives_in_branch_schema(self):
         schema = self.branch.schema_name
@@ -260,47 +264,46 @@ class RemovedModelMigrationTestCase(TestCase):
 
         def copy_rows(apps, schema_editor):
             model = apps.get_model('dcim', 'TransientModel')
-            model.objects.create(name='Row 1')
+            first, second = model.objects.create(name='Row 1'), model.objects.create(name='Row 2')
+            first.peers.add(second)
             seen['db'] = model.objects.db
+            seen['through_db'] = model.peers.through.objects.db
             with self.connection.cursor() as cursor:
-                cursor.execute(f'SELECT name FROM "{schema}".dcim_transientmodel')
+                cursor.execute(f'SELECT name FROM "{schema}".dcim_transientmodel ORDER BY name')
                 seen['rows'] = cursor.fetchall()
+                cursor.execute(f'SELECT count(*) FROM "{schema}".dcim_transientmodel_peers')
+                seen['peers'] = cursor.fetchone()[0]
 
+        # A plain (not change-logged) model with an auto-created M2M table
         migration = migrations.Migration('9999_transient', 'dcim')
         migration.operations = [
             migrations.CreateModel(
                 name='TransientModel',
                 fields=[
                     ('id', models.BigAutoField(primary_key=True)),
-                    ('created', models.DateTimeField(auto_now_add=True, null=True)),
-                    ('last_updated', models.DateTimeField(auto_now=True, null=True)),
                     ('name', models.CharField(max_length=100)),
+                    ('peers', models.ManyToManyField(to='dcim.transientmodel', symmetrical=False)),
                 ],
             ),
             migrations.RunPython(copy_rows, migrations.RunPython.noop),
             migrations.DeleteModel(name='TransientModel'),
         ]
-
-        with activate_branch(self.branch), self.connection.schema_editor() as schema_editor:
-            migration.apply(ProjectState(), schema_editor)
+        self._apply(migration, ProjectState())
 
         self.assertEqual(seen['db'], self.branch.connection_name)
-        self.assertEqual(seen['rows'], [('Row 1',)])
-        with self.connection.cursor() as cursor:
-            cursor.execute('SELECT to_regclass(%s)', [f'"{schema}".dcim_transientmodel'])
-            self.assertIsNone(cursor.fetchone()[0])
+        self.assertEqual(seen['through_db'], self.branch.connection_name)
+        self.assertEqual(seen['rows'], [('Row 1',), ('Row 2',)])
+        self.assertEqual(seen['peers'], 1)
+        self.assertFalse(self._table_exists(f'"{schema}".dcim_transientmodel'))
         self.assertFalse(self._table_exists('public.dcim_transientmodel'))
 
-    def test_removed_change_logged_model_already_in_branch(self):
+    def test_removed_model_already_in_branch(self):
         schema = self.branch.schema_name
         seen = {}
         # Same-named tables in both schemas; search_path would resolve either
         with self.connection.cursor() as cursor:
             for table, row in ((f'"{schema}".dcim_oldmodel', 'Branch'), ('public.dcim_oldmodel', 'Main')):
-                cursor.execute(
-                    f'CREATE TABLE {table} (id bigserial PRIMARY KEY, name varchar(100), '
-                    f'created timestamptz, last_updated timestamptz)'
-                )
+                cursor.execute(f'CREATE TABLE {table} (id bigserial PRIMARY KEY, name varchar(100))')
                 cursor.execute(f'INSERT INTO {table} (name) VALUES (%s)', [row])
         self.addCleanup(self._drop_public_table, 'dcim_oldmodel')
 
@@ -313,23 +316,17 @@ class RemovedModelMigrationTestCase(TestCase):
             migrations.RunPython(read_rows, migrations.RunPython.noop),
             migrations.DeleteModel(name='OldModel'),
         ]
-        with activate_branch(self.branch), self.connection.schema_editor() as schema_editor:
-            migration.apply(self._removed_model_state('OldModel', change_logged=True), schema_editor)
+        self._apply(migration, self._removed_model_state('OldModel'))
 
         self.assertEqual(seen['rows'], ['Branch'])
         self.assertFalse(self._table_exists(f'"{schema}".dcim_oldmodel'))
         self.assertTrue(self._table_exists('public.dcim_oldmodel'))
 
-    def test_removed_plain_model_is_not_migrated_in_branch(self):
-        # A model without change logging was never copied into the branch, and main has already dropped it
-        migration = migrations.Migration('9999_plain', 'dcim')
-        migration.operations = [migrations.DeleteModel(name='OldPlainModel')]
-        state = self._removed_model_state('OldPlainModel', change_logged=False)
-        model = state.apps.get_model('dcim', 'OldPlainModel')
-        with activate_branch(self.branch):
-            self.assertEqual(model.objects.db, 'default')
-            with self.connection.schema_editor() as schema_editor:
-                migration.apply(state, schema_editor)
+    def test_removed_model_absent_from_branch_is_not_migrated(self):
+        # Created before the branch was provisioned but never copied into it; main has already dropped it
+        migration = migrations.Migration('9999_absent', 'dcim')
+        migration.operations = [migrations.DeleteModel(name='AbsentModel')]
+        self._apply(migration, self._removed_model_state('AbsentModel'))
 
     def _drop_public_table(self, table):
         with self.connection.cursor() as cursor:

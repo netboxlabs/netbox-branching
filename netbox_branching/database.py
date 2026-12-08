@@ -5,7 +5,7 @@ from django.db import DEFAULT_DB_ALIAS
 from netbox.registry import registry
 
 from .contextvars import active_branch
-from .utilities import is_removed_change_logged_model, supports_branching
+from .utilities import is_removed_model, removed_model_in_branch, supports_branching
 
 __all__ = ('BranchAwareRouter',)
 
@@ -27,12 +27,18 @@ class BranchAwareRouter:
             warnings.warn(f'Routing database query for {model} before branching support is initialized.')
             return None
 
+        branch = active_branch.get()
+
+        # A removed model's table can only exist in a migrating branch; main has already dropped it
+        if branch and is_removed_model(model):
+            return self._get_connection(branch)
+
         # Bail if the model does not support branching
         if not supports_branching(model):
             return None
 
         # Return the schema for the active branch (if any)
-        if branch := active_branch.get():
+        if branch:
             return self._get_connection(branch)
         return None
 
@@ -79,8 +85,9 @@ class BranchAwareRouter:
                 )
                 .exists()
             ):
-                # A removed model has no ObjectType; migrate it in the branch only if it was change-logged (branched)
+                # A removed model has no ObjectType; migrate it only if the branch creates or already holds its table
                 model = hints.get('model')
-                if model is None or not is_removed_change_logged_model(model) or not supports_branching(model):
+                if model is None or not is_removed_model(model):
                     return False
+                return removed_model_in_branch(model, db, db.removeprefix(self.connection_prefix))
         return None

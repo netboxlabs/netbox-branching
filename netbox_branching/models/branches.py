@@ -54,6 +54,7 @@ from netbox_branching.utilities import (
     ChangeSummary,
     UniqueValueReleaser,
     activate_branch,
+    creating_removed_models,
     get_branchable_object_types,
     get_tables_to_replicate,
     is_job_abandoned,
@@ -1085,12 +1086,17 @@ class Branch(JobsMixin, PrimaryModel):
                 # historical-model queries fall through the BranchAwareRouter to the default
                 # connection and read from main, which may have already been migrated past
                 # columns the branch's pending migration still depends on.
-                with activate_branch(self), _branch_isolated_runsql(self.schema_name, main_schema):
-                    # Apply each migration individually, faking those that only affect
-                    # non-branchable models to prevent RunSQL from inadvertently operating
-                    # on the main schema via the search_path. See GitHub issue #423.
+                # Apply each migration individually, faking those that only affect
+                # non-branchable models to prevent RunSQL from inadvertently operating
+                # on the main schema via the search_path. See GitHub issue #423.
+                fakes = {m: _fake_for_branch(m) for m, _ in plan}
+                with (
+                    activate_branch(self),
+                    _branch_isolated_runsql(self.schema_name, main_schema),
+                    creating_removed_models(m for m, fake in fakes.items() if not fake),
+                ):
                     full_plan = executor.migration_plan(executor.loader.graph.leaf_nodes(), clean_start=True)
-                    migrations_to_run = {m for m, _ in plan}
+                    migrations_to_run = set(fakes)
                     # _create_project_state is a private Django API (MigrationExecutor). It builds
                     # the current ProjectState from all applied migrations, which apply_migration
                     # requires as its starting point. There is no public equivalent as of Django 5.x.
@@ -1099,7 +1105,7 @@ class Branch(JobsMixin, PrimaryModel):
                         if not migrations_to_run:
                             break
                         if migration in migrations_to_run:
-                            fake = _fake_for_branch(migration)
+                            fake = fakes[migration]
                             state = executor.apply_migration(state, migration, fake=fake)
                             if fake:
                                 # apply_migration() doesn't advance the state when faking, leaving
