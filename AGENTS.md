@@ -242,6 +242,7 @@ After model changes, generate a migration with `python netbox/manage.py makemigr
   Use these instead of re-implementing `_get_base_url()` per test case.
 - Run via NetBox's test runner: `python netbox/manage.py test netbox_branching.tests --keepdb`. The `--keepdb` flag preserves the test database and branch schemas between runs, which is important for speed.
 - The runner uses NetBox's settings and creates a real PostgreSQL test database — branch schema provisioning and teardown happen against a real database. Do not mock the database.
+- `testing/configuration.py` uses Redis databases 15 (tasks) and 14 (cache) instead of NetBox's default 0 and 1, so tests never share queues or cache with a NetBox that uses them.
 - Test modules:
 
 | Module | Coverage area |
@@ -447,7 +448,7 @@ had cleared, discarding that edit. Cleared fields now stay empty.
 - **Branch stuck in a transitional status** — A background job likely failed. Check the job log in the NetBox UI or database. The job timeout is configurable via `job_timeout` (default 3600 s).
 - **Conflict detected on merge** — `ChangeDiff` found that the same object was modified in both main and the branch since the last sync. Sync the branch first to incorporate main's changes, then re-attempt the merge.
 - **`PENDING_MIGRATIONS` status** — The branch schema is missing Django migrations that have been applied to main. Run `MigrateBranchJob` (or use the Migrate button in the UI) to apply them.
-- **Tests fail with connection errors** — Ensure PostgreSQL and Redis are running and accessible. The test config in `testing/configuration.py` expects both on localhost default ports.
+- **Tests fail with connection errors** — Ensure PostgreSQL and Redis are running and accessible. The test config in `testing/configuration.py` expects both on localhost default ports, with Redis databases 15 and 14.
 - **Branch connections leak over time** — Likely missing the `request_started`/`request_finished` signal hookup for `close_old_branch_connections`. This is registered automatically in `AppConfig.ready()`; confirm the plugin loaded correctly.
 
 ## References
