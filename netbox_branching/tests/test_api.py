@@ -422,6 +422,43 @@ class BranchRevertAPITestCase(BaseBranchAPITestCase, TestCase):
     invalid_status = BranchStatusChoices.READY
 
 
+class DisplayURLAPITestCase(BaseAPITestCase, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.branch = Branch(name='Branch 1')
+        self.branch.save(provision=False)
+        self.diff = ChangeDiff.objects.create(
+            branch=self.branch,
+            object_type=ContentType.objects.get_for_model(Site),
+            object_id=1,
+            action=ObjectChangeActionChoices.ACTION_CREATE,
+        )
+
+    def _get(self, viewname, query='', **kwargs):
+        url = reverse(f'plugins-api:netbox_branching-api:{viewname}', **kwargs)
+        response = self.client.get(f'{url}?{query}' if query else url, **self.header)
+        self.assertEqual(response.status_code, 200)
+        return json.loads(response.content)
+
+    def test_branch_display_url(self):
+        expected = f'http://testserver{self.branch.get_absolute_url()}'
+        detail = self._get('branch-detail', kwargs={'pk': self.branch.pk})
+        self.assertEqual(detail['display_url'], expected)
+        self.assertEqual(self._get('branch-list')['results'][0]['display_url'], expected)
+
+    def test_branch_display_url_requested_fields(self):
+        result = self._get('branch-list', query='fields=id,display_url')['results'][0]
+        self.assertEqual(
+            result, {'id': self.branch.pk, 'display_url': f'http://testserver{self.branch.get_absolute_url()}'}
+        )
+
+    def test_changediff_display_url(self):
+        expected = f'http://testserver{self.diff.get_absolute_url()}'
+        detail = self._get('changediff-detail', kwargs={'pk': self.diff.pk})
+        self.assertEqual(detail['display_url'], expected)
+        self.assertEqual(self._get('changediff-list')['results'][0]['display_url'], expected)
+
+
 class ChangeDiffSerializerTestCase(BaseAPITestCase, FastTeardownTransactionTestCase):
     """
     Verify that the ChangeDiff API endpoint serializes CREATE and DELETE records

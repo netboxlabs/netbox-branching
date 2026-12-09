@@ -34,6 +34,7 @@ class BranchSerializer(NetBoxModelSerializer):
         fields = (
             'id',
             'url',
+            'display_url',
             'display',
             'name',
             'status',
@@ -95,6 +96,7 @@ class ChangeDiffSerializer(NetBoxModelSerializer):
         fields = (
             'id',
             'url',
+            'display_url',
             'display',
             'branch',
             'object_type',
