@@ -21,6 +21,7 @@ from dcim.models import Site
 from netbox_branching.contextvars import active_branch
 from netbox_branching.database import BranchAwareRouter
 from netbox_branching.models import Branch
+from netbox_branching.models.branches import _fake_for_branch
 from netbox_branching.utilities import (
     DynamicSchemaDict,
     _get_tracked_branch_aliases,
@@ -326,7 +327,25 @@ class RemovedModelMigrationTestCase(TestCase):
         # Created before the branch was provisioned but never copied into it; main has already dropped it
         migration = migrations.Migration('9999_absent', 'dcim')
         migration.operations = [migrations.DeleteModel(name='AbsentModel')]
-        self._apply(migration, self._removed_model_state('AbsentModel'))
+        state = self._removed_model_state('AbsentModel')
+        model = state.apps.get_model('dcim', 'AbsentModel')
+        with creating_removed_models([migration]):
+            self.assertFalse(
+                BranchAwareRouter().allow_migrate(
+                    self.branch.connection_name, 'dcim', model_name='absentmodel', model=model
+                )
+            )
+        self._apply(migration, state)
+
+    def test_migration_creating_removed_model_is_not_faked(self):
+        # Altering a non-branchable model alone is faked; also creating a removed model must not be
+        alter = migrations.AlterField(model_name='job', name='name', field=models.CharField(max_length=200))
+        create = migrations.CreateModel(name='GoneModel', fields=[('id', models.BigAutoField(primary_key=True))])
+        migration = migrations.Migration('9999_gone', 'core')
+        migration.operations = [alter]
+        self.assertTrue(_fake_for_branch(migration))
+        migration.operations = [create, alter]
+        self.assertFalse(_fake_for_branch(migration))
 
     def _drop_public_table(self, table):
         with self.connection.cursor() as cursor:

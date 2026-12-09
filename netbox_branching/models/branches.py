@@ -17,6 +17,7 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, connection, connections, models, transaction
 from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.operations import CreateModel, DeleteModel
 from django.db.migrations.operations.special import RunSQL, SeparateDatabaseAndState
 from django.db.models.signals import post_save, pre_delete
 from django.db.utils import DatabaseError, ProgrammingError
@@ -172,6 +173,13 @@ def _fake_for_branch(migration):
                 f'for branch schema migration. This migration will not be faked.'
             )
             return False
+        if isinstance(operation, (CreateModel, DeleteModel)):
+            try:
+                apps.get_model(migration.app_label, operation.name)
+            except LookupError:
+                # A removed model's table may be created and used within the branch, so don't fake
+                return False
+            continue
         if (model_name := getattr(operation, 'model_name', None)) is None:
             continue
         has_model_operations = True
@@ -1081,15 +1089,15 @@ class Branch(JobsMixin, PrimaryModel):
         main_schema = get_plugin_config('netbox_branching', 'main_schema')
         if plan := executor.migration_plan(targets):
             try:
+                # Apply each migration individually, faking those that only affect
+                # non-branchable models to prevent RunSQL from inadvertently operating
+                # on the main schema via the search_path. See GitHub issue #423.
+                fakes = {m: _fake_for_branch(m) for m, _ in plan}
                 # Activate the branch so that any ORM queries inside data migrations
                 # (RunPython) route to the branch schema rather than main. Without this,
                 # historical-model queries fall through the BranchAwareRouter to the default
                 # connection and read from main, which may have already been migrated past
                 # columns the branch's pending migration still depends on.
-                # Apply each migration individually, faking those that only affect
-                # non-branchable models to prevent RunSQL from inadvertently operating
-                # on the main schema via the search_path. See GitHub issue #423.
-                fakes = {m: _fake_for_branch(m) for m, _ in plan}
                 with (
                     activate_branch(self),
                     _branch_isolated_runsql(self.schema_name, main_schema),
