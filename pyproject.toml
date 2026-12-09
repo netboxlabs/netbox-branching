@@ -1,13 +1,14 @@
 # See PEP 517 / PEP 621 for the spec of this file.
 #
-# This pyproject.toml follows the NetBox Labs plugin scaffold
-# (https://github.com/netboxlabs/netbox-plugin-scaffold); see .copier-answers.yml.
+# This pyproject.toml is generated from the NetBox Labs plugin scaffold.
 # The NetBox version range this plugin supports lives in PluginConfig
-# (see netbox_branching/__init__.py: min_version / max_version), not here.
-# Update both places when you bump the supported range.
+# (see netbox_branching/__init__.py: min_version / max_version),
+# not here. Update both places when you bump the supported range.
 #
 # [tool.*] sections are sorted alphabetically by top-level tool name.
-# Keep [tool.ruff] in this file; do not reintroduce a separate ruff.toml.
+# Keep [tool.ruff] in this file; do not introduce a separate ruff.toml
+# or .ruff.toml. Sub-tables under each tool (e.g. [tool.ruff.lint.*],
+# [tool.setuptools.packages.find]) preserve their natural reading order.
 
 [build-system]
 requires = ["setuptools>=77.0.3"]
@@ -19,6 +20,7 @@ name = "netboxlabs-netbox-branching"
 version = "1.2.4"
 description = "A git-like branching implementation for NetBox"
 readme = { file = "README.md", content-type = "text/markdown" }
+license = "LicenseRef-NLUL-1.0"
 license-files = ["LICENSE.md"]
 requires-python = ">=3.12"
 authors = [
@@ -31,11 +33,10 @@ keywords = ["netbox", "netbox-plugin"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Framework :: Django",
-    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.1",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
     "Intended Audience :: Telecommunications Industry",
-    "License :: Other/Proprietary License",
     "Natural Language :: English",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
@@ -45,7 +46,6 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: System :: Networking",
 ]
-dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/netboxlabs/netbox-branching"
@@ -56,15 +56,16 @@ Changelog = "https://github.com/netboxlabs/netbox-branching/releases"
 
 [project.optional-dependencies]
 dev = [
-    "build==1.2.2",
-    "twine==6.1.0",
+    "build==1.6.1",
+    "twine==7.0.0",
 ]
 test = [
     "check-manifest==0.51",
-    "coverage[toml]==7.6.10",
+    "coverage[toml]==7.17.0",
+    "tblib==3.2.2",
 ]
 docs = [
-    "zensical==0.0.73",
+    "zensical==0.1.1",
 ]
 
 [tool.check-manifest]
@@ -77,6 +78,7 @@ ignore = [
     "AGENTS.md",
     "CLAUDE.md",
     "COMPATIBILITY.md",
+    "CONTRIBUTING.md",
     "SECURITY.md",
     "docs/*.md",
     "docs/models/*.md",
@@ -88,6 +90,7 @@ ignore = [
     "testing/configuration.py",
     # Per-view query-count baseline: test-only tooling, not distribution content.
     "netbox_branching/tests/query_counts.json",
+    "uv.lock",
     ".github/ISSUE_TEMPLATE/*.yaml",
     ".github/ISSUE_TEMPLATE/config.yml",
     ".github/labels.yml",
@@ -97,8 +100,10 @@ ignore = [
 ]
 
 [tool.codespell]
-# Path patterns relative to repo root; extend as needed.
+# Path patterns relative to repo root; extend as needed per plugin.
 skip = "*.po,*.lock,*.svg,*.min.js,*.min.css,docs/_build,site,build,dist,.git"
+# Add comma-separated tokens here when a plugin needs to whitelist false-positives.
+# Leave commented when empty: codespell's pyproject parser rejects ignore-words-list = "".
 # `ot` is the conventional loop variable for a NetBox ObjectType, not a typo.
 ignore-words-list = "ot"
 count = true
@@ -160,7 +165,7 @@ indent-width = 4
 # Ignore files and directories listed in .gitignore.
 respect-gitignore = true
 
-# Generate and lint against the lowest-supported Python.
+# Generate and lint against the lowest-supported Python (python_version prompt).
 target-version = "py312"
 
 [tool.ruff.lint]
@@ -191,7 +196,7 @@ extend-select = [
     "SIM",   # flake8-simplify: catch straightforward simplification opportunities.
     "PTH",   # flake8-use-pathlib: prefer pathlib APIs over os/os.path where practical.
 
-    # Django/i18n safety. These pair well with the UP032 ignore because translation
+    # Django/i18n safety. These pair well with NetBox's UP032 ignore because translation
     # strings should remain statically extractable rather than being interpolated first.
     "INT",   # flake8-gettext: prevent f-string, .format(), and %-formatting inside gettext calls.
 
@@ -243,6 +248,8 @@ extend-select = [
     "B039",  # flake8-bugbear: prevent mutable defaults for context variables.
 
     # Ruff-specific correctness and maintenance checks.
+    # RUF009 is intentionally not selected: Strawberry Django uses calls such as
+    # strawberry_django.filter_field() as dataclass field metadata, not as shared mutable defaults.
     "RUF008",  # Ruff: prevent mutable dataclass defaults.
     "RUF016",  # Ruff: catch invalid index types.
     "RUF018",  # Ruff: catch assignment expressions inside assert statements.
@@ -270,6 +277,10 @@ extend-select = [
 
     # Test/mock correctness.
     "PGH005",  # pygrep-hooks: catch invalid access to mock attributes.
+
+    # Note: SLF is intentionally not selected for now. NetBox has legitimate internal
+    # and test code that reaches into framework/private members, and SLF currently maps
+    # to the very broad private-member-access rule.
 ]
 
 # If you add a rule to `ignore`, document the rationale inline below AND in the
@@ -326,9 +337,9 @@ line-ending = "lf"
 
 # Skip auto-format on Django-emitted migrations; their generated layout
 # (multi-arg call wrapping, dict-in-call) is not Ruff-canonical and
-# reformatting them produces noisy diffs without semantic value.
-# testing/configuration.py is maintained by hand as a reference config.
-exclude = ["**/migrations/*.py", "testing/configuration.py"]
+# reformatting them produces noisy diffs without semantic value. This is
+# additive over the top-level Ruff exclude defaults.
+exclude = ["**/migrations/*.py"]
 
 # Packaging is verified at release time by scripts/verify_wheel_contents.py and
 # scripts/verify_release_tag.py; keep this block in step with those checks.
