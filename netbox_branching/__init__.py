@@ -1,6 +1,6 @@
 __author__ = 'NetBox Labs'
 __email__ = 'support@netboxlabs.com'
-__version__ = '1.2.4'
+__version__ = '1.2.5'
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured

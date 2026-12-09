@@ -1,5 +1,17 @@
 # Change Log
 
+## v1.2.5
+
+### Bug Fixes
+
+* [#690](https://github.com/netboxlabs/netbox-branching/issues/690) - Populate fields set by `pre_save()`, such as `last_updated`, when replaying changes
+* [#721](https://github.com/netboxlabs/netbox-branching/issues/721) - Free unique values swapped between objects when merging, reverting or syncing a branch
+* [#739](https://github.com/netboxlabs/netbox-branching/issues/739) - Fix squash revert of an interface created with an existing MAC address as its primary
+* [#740](https://github.com/netboxlabs/netbox-branching/issues/740) - Don't replay counter cache fields when merging, syncing or reverting a branch
+* [#743](https://github.com/netboxlabs/netbox-branching/issues/743) - Refresh cached fields on squashed creates from the branch, so components of a moved device keep the correct site, location and rack
+
+---
+
 ## v1.2.4
 
 ### Bug Fixes
