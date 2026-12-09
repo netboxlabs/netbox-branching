@@ -76,3 +76,13 @@ PYTHONPATH=$PLUGIN_ROOT/testing \
 NETBOX_CONFIGURATION=configuration \
 python manage.py test netbox_branching.tests
 ```
+
+## Support
+
+Report bugs and request features in this repository's issues. See
+[CONTRIBUTING.md](CONTRIBUTING.md) to contribute and
+[SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## License
+
+See [LICENSE.md](LICENSE.md). Copyright (c) 2026 NetBox Labs.
