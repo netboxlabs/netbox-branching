@@ -1211,6 +1211,10 @@ class ChangeDiffListViewTestCase(TestCase):
         self.assertNotIn('/None"', content)
         self.assertIn('id="export_current_view"', content)
 
+        response = self.client.get(reverse('plugins:netbox_branching:changediff_list') + '?export=table')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response['Content-Type'].startswith('text/csv'))
+
 
 class BranchJobReportLayoutTestCase(TestCase):
     """Cover the merge report panels and the tab's visibility."""
