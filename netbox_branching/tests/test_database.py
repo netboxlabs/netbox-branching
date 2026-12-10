@@ -337,15 +337,13 @@ class RemovedModelMigrationTestCase(TestCase):
             )
         self._apply(migration, state)
 
-    def test_migration_creating_removed_model_is_not_faked(self):
-        # Altering a non-branchable model alone is faked; also creating a removed model must not be
+    def test_migration_creating_removed_model_is_still_faked(self):
+        # Running it would also run its RunPython/RunSQL against main's non-branchable tables
         alter = migrations.AlterField(model_name='job', name='name', field=models.CharField(max_length=200))
         create = migrations.CreateModel(name='GoneModel', fields=[('id', models.BigAutoField(primary_key=True))])
         migration = migrations.Migration('9999_gone', 'core')
-        migration.operations = [alter]
+        migration.operations = [create, alter, migrations.RunPython(migrations.RunPython.noop)]
         self.assertTrue(_fake_for_branch(migration))
-        migration.operations = [create, alter]
-        self.assertFalse(_fake_for_branch(migration))
 
     def _drop_public_table(self, table):
         with self.connection.cursor() as cursor:

@@ -17,7 +17,6 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, connection, connections, models, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.db.migrations.operations import CreateModel, DeleteModel
 from django.db.migrations.operations.special import RunSQL, SeparateDatabaseAndState
 from django.db.models.signals import post_save, pre_delete
 from django.db.utils import DatabaseError, ProgrammingError
@@ -173,13 +172,6 @@ def _fake_for_branch(migration):
                 f'for branch schema migration. This migration will not be faked.'
             )
             return False
-        if isinstance(operation, (CreateModel, DeleteModel)):
-            try:
-                apps.get_model(migration.app_label, operation.name)
-            except LookupError:
-                # A removed model's table may be created and used within the branch, so don't fake
-                return False
-            continue
         if (model_name := getattr(operation, 'model_name', None)) is None:
             continue
         has_model_operations = True
