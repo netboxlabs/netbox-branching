@@ -13,7 +13,10 @@ surface as confusing routing errors. The tests here pin down the contracts of
 each primitive in isolation so regressions can be diagnosed quickly.
 """
 
+from unittest.mock import patch
+
 from django.db import connections, migrations, models
+from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.state import ProjectState
 from django.test import TestCase, override_settings
 
@@ -337,7 +340,7 @@ class RemovedModelMigrationTestCase(TestCase):
             )
         self._apply(migration, state)
 
-    def test_removed_model_deleted_then_recreated(self):
+    def test_branch_migrate_removed_model_deleted_then_recreated(self):
         # The first delete must skip the absent table even though a later migration creates it again
         schema = self.branch.schema_name
         delete = migrations.Migration('0005_delete', 'dcim')
@@ -348,11 +351,24 @@ class RemovedModelMigrationTestCase(TestCase):
         ]
         delete_again = migrations.Migration('0008_delete', 'dcim')
         delete_again.operations = [migrations.DeleteModel(name='ReusedModel')]
+        plan = [(delete, False), (create, False), (delete_again, False)]
 
-        state = self._removed_model_state('ReusedModel')
-        for migration, table_exists in ((delete, False), (create, True), (delete_again, False)):
-            state = self._apply(migration, state)
-            self.assertEqual(self._table_exists(f'"{schema}".dcim_reusedmodel'), table_exists)
+        self.branch.save(provision=False)
+        # Keep the recorder from falling back to main's django_migrations via search_path
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'CREATE TABLE "{schema}".django_migrations (LIKE public.django_migrations INCLUDING ALL)')
+        with (
+            patch.object(MigrationExecutor, 'migration_plan', return_value=plan),
+            patch.object(
+                MigrationExecutor, '_create_project_state', return_value=self._removed_model_state('ReusedModel')
+            ),
+        ):
+            self.branch.migrate(user=None)
+
+        self.assertFalse(self._table_exists(f'"{schema}".dcim_reusedmodel'))
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'SELECT name FROM "{schema}".django_migrations ORDER BY name')
+            self.assertEqual([row[0] for row in cursor.fetchall()], ['0005_delete', '0006_create', '0008_delete'])
 
     def test_migration_creating_removed_model_is_still_faked(self):
         # Running it would also run its RunPython/RunSQL against main's non-branchable tables
