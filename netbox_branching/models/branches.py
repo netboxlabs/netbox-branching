@@ -1090,11 +1090,7 @@ class Branch(JobsMixin, PrimaryModel):
                 # historical-model queries fall through the BranchAwareRouter to the default
                 # connection and read from main, which may have already been migrated past
                 # columns the branch's pending migration still depends on.
-                with (
-                    activate_branch(self),
-                    _branch_isolated_runsql(self.schema_name, main_schema),
-                    creating_removed_models(m for m, fake in fakes.items() if not fake),
-                ):
+                with activate_branch(self), _branch_isolated_runsql(self.schema_name, main_schema):
                     full_plan = executor.migration_plan(executor.loader.graph.leaf_nodes(), clean_start=True)
                     migrations_to_run = set(fakes)
                     # _create_project_state is a private Django API (MigrationExecutor). It builds
@@ -1106,7 +1102,9 @@ class Branch(JobsMixin, PrimaryModel):
                             break
                         if migration in migrations_to_run:
                             fake = fakes[migration]
-                            state = executor.apply_migration(state, migration, fake=fake)
+                            # Only this migration's creates count; earlier ones are found in the branch schema
+                            with creating_removed_models([] if fake else [migration]):
+                                state = executor.apply_migration(state, migration, fake=fake)
                             if fake:
                                 # apply_migration() doesn't advance the state when faking, leaving
                                 # later data migrations with stale historical models. (#617)

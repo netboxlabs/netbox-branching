@@ -257,7 +257,7 @@ class RemovedModelMigrationTestCase(TestCase):
             creating_removed_models([migration]),
             self.connection.schema_editor() as schema_editor,
         ):
-            migration.apply(state, schema_editor)
+            return migration.apply(state, schema_editor)
 
     def test_removed_model_lives_in_branch_schema(self):
         schema = self.branch.schema_name
@@ -336,6 +336,23 @@ class RemovedModelMigrationTestCase(TestCase):
                 )
             )
         self._apply(migration, state)
+
+    def test_removed_model_deleted_then_recreated(self):
+        # The first delete must skip the absent table even though a later migration creates it again
+        schema = self.branch.schema_name
+        delete = migrations.Migration('0005_delete', 'dcim')
+        delete.operations = [migrations.DeleteModel(name='ReusedModel')]
+        create = migrations.Migration('0006_create', 'dcim')
+        create.operations = [
+            migrations.CreateModel(name='ReusedModel', fields=[('id', models.BigAutoField(primary_key=True))])
+        ]
+        delete_again = migrations.Migration('0008_delete', 'dcim')
+        delete_again.operations = [migrations.DeleteModel(name='ReusedModel')]
+
+        state = self._removed_model_state('ReusedModel')
+        for migration, table_exists in ((delete, False), (create, True), (delete_again, False)):
+            state = self._apply(migration, state)
+            self.assertEqual(self._table_exists(f'"{schema}".dcim_reusedmodel'), table_exists)
 
     def test_migration_creating_removed_model_is_still_faked(self):
         # Running it would also run its RunPython/RunSQL against main's non-branchable tables
