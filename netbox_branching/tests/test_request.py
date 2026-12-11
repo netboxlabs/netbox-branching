@@ -334,7 +334,10 @@ class RequestTestCase(TestCase):
         Assert that the request processors refuse a request replayed by a background job, rather
         than leave it to run in main.
         """
-        with self.assertRaisesMessage(AbortRequest, message), apply_request_processors(request):
+        with (
+            self.assertRaisesMessage(AbortRequest, message),
+            apply_request_processors(request, propagate_abort=True),
+        ):
             self.fail('The request processors ran a request naming an unusable branch')
         self.assertIsNone(active_branch.get())
 
