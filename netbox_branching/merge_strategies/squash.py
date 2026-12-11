@@ -21,8 +21,8 @@ from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
 
-# Rows fetched per query when refreshing squashed creates' private fields
-PRIVATE_FIELDS_CHUNK_SIZE = 1000
+# Rows fetched per query when refreshing squashed creates from the branch
+REFRESH_CHUNK_SIZE = 1000
 
 
 class ActionType(StrEnum):
@@ -219,12 +219,12 @@ class SquashMergeStrategy(MergeStrategy):
                     collapsed.final_action = ActionType.SKIP
 
     @staticmethod
-    def _refresh_private_fields(branch, collapsed_changes):
+    def _refresh_creates(branch, collapsed_changes):
         """
-        Take each collapsed CREATE's private (underscore-prefixed) fields from its current row in the branch. These
-        hold derived state, often kept by database triggers which log no change, so the last logged value can be stale.
-        UPDATEs replay only public fields, leaving private ones to the destination. Values derived from objects main
-        changed after the last sync stay stale until the branch is synced. (#743)
+        Take each collapsed CREATE's fields from its current row in the branch. Database triggers and queryset updates
+        (e.g. a rack's location cascading to its devices) change rows without logging a change, so the last logged
+        values can be stale. UPDATEs replay only the fields they touched, so need no refresh. Values derived from
+        objects main changed after the last sync stay stale until the branch is synced.
         """
         creates_by_model = defaultdict(dict)
         for collapsed in collapsed_changes.values():
@@ -232,13 +232,11 @@ class SquashMergeStrategy(MergeStrategy):
                 creates_by_model[collapsed.model_class][collapsed.key[1]] = collapsed
 
         for model, creates in creates_by_model.items():
-            fields = [field.name for field in model._meta.concrete_fields if field.name.startswith('_')]
-            if not fields:
-                continue
+            fields = [field.name for field in model._meta.concrete_fields if not field.primary_key]
             queryset = model._base_manager.using(branch.connection_name).only('pk', *fields)
             pks = list(creates)
-            for i in range(0, len(pks), PRIVATE_FIELDS_CHUNK_SIZE):
-                instances = queryset.filter(pk__in=pks[i : i + PRIVATE_FIELDS_CHUNK_SIZE])
+            for i in range(0, len(pks), REFRESH_CHUNK_SIZE):
+                instances = queryset.filter(pk__in=pks[i : i + REFRESH_CHUNK_SIZE])
                 for row in json.loads(serializers.serialize('json', instances, fields=fields)):
                     data = creates[row['pk']].postchange_data
                     data.update({name: value for name, value in row['fields'].items() if name in data})
@@ -252,7 +250,7 @@ class SquashMergeStrategy(MergeStrategy):
         logger.info('Collapsing ObjectChanges by object (incremental)...')
         collapsed_changes, _ = SquashMergeStrategy._collapse_changes(changes, logger)
         SquashMergeStrategy._skip_updates_missing_in_main(collapsed_changes, logger)
-        SquashMergeStrategy._refresh_private_fields(branch, collapsed_changes)
+        SquashMergeStrategy._refresh_creates(branch, collapsed_changes)
 
         # Order collapsed changes based on dependencies
         ordered_changes = SquashMergeStrategy._order_collapsed_changes(collapsed_changes, logger, operation='merge')

@@ -2621,6 +2621,48 @@ class BaseMergeTests(CableTestMixin):
         """A component's stale _location must not reference a location deleted in the branch. Refs: #743"""
         self._merge_component_of_moved_device(delete_old_location=True)
 
+    def _merge_device_in_moved_rack(self, delete_old_location):
+        """Merge a branch which creates a device in a rack, then moves the rack to another location."""
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            location_a = Location.objects.create(site=site, name='Location A', slug='location-a')
+            location_b = Location.objects.create(site=site, name='Location B', slug='location-b')
+            rack = Rack.objects.create(site=site, location=location_a, name='Rack 1')
+            device = Device.objects.create(
+                name='Device 1',
+                site=site,
+                location=location_a,
+                rack=rack,
+                device_type=self.device_type,
+                role=self.device_role,
+            )
+        with activate_branch(branch):
+            # Moving the rack cascades its location to the device without logging a change for it
+            self._edit(rack, location=location_b)
+            if delete_old_location:
+                with event_tracking(self._make_request()):
+                    Location.objects.get(pk=location_a.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertEqual(Rack.objects.get(pk=rack.pk).location_id, location_b.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).location_id, location_b.pk)
+
+        branch.revert(user=self.user, commit=True)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+        self.assertFalse(Rack.objects.filter(pk=rack.pk).exists())
+        self.assertFalse(Location.objects.filter(site=site).exists())
+
+    def test_merge_device_in_moved_rack(self):
+        """A device created in a rack follows the rack's later move to another location."""
+        self._merge_device_in_moved_rack(delete_old_location=False)
+
+    def test_merge_device_in_moved_rack_old_location_deleted(self):
+        """A device's stale location must not reference a location deleted in the branch."""
+        self._merge_device_in_moved_rack(delete_old_location=True)
+
 
 class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge using iterative merge strategy."""
