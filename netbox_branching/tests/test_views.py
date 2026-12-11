@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.contrib.messages import get_messages
+from django.contrib.messages import ERROR, SUCCESS, get_messages
 from django.core.exceptions import ValidationError
 from django.db import connection, connections
 from django.test import RequestFactory, TestCase, override_settings
@@ -18,12 +18,13 @@ from netbox.context import current_request
 from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import QUERY_PARAM
-from netbox_branching.jobs import MergeBranchJob
+from netbox_branching.jobs import MergeBranchJob, SyncBranchJob
 from netbox_branching.models import Branch, ChangeDiff
 from netbox_branching.tables import ChangesGroupedTable, ChangesTable
 from netbox_branching.tests.plugin_testing import PluginTestCases
+from netbox_branching.tests.test_stuck_branches import BranchConnectionCleanupMixin, make_branch, make_job
 from netbox_branching.tests.utils import FastTeardownTransactionTestCase, provision_branch
-from netbox_branching.utilities import activate_branch
+from netbox_branching.utilities import RQ_JOB_MISSING, activate_branch
 from netbox_branching.views import BaseBranchActionView, GroupedChangesViewMixin
 from utilities.testing import create_tags
 
@@ -440,6 +441,106 @@ class BranchMigrateViewTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         msg_texts = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertTrue(any('not ready' in t.lower() for t in msg_texts))
+
+
+class BranchJobStatusViewTestCase(BranchConnectionCleanupMixin, TestCase):
+    """
+    The branch view polls a status fragment while a branch job runs, then reports its outcome.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='jobstatus_super', is_superuser=True)
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+
+    @staticmethod
+    def _url(branch, job):
+        url = reverse('plugins:netbox_branching:branch_job-status', kwargs={'pk': branch.pk})
+        return f'{url}?job={job.pk}'
+
+    def test_branch_view_polls_while_a_job_is_pending(self):
+        # Enqueuing leaves the branch READY until a worker picks the job up
+        branch = make_branch('Pending Poll', BranchStatusChoices.READY)
+        job = make_job(branch, MergeBranchJob.Meta.name, status=JobStatusChoices.STATUS_PENDING)
+        with patch('netbox_branching.utilities._get_rq_job_status', return_value='queued'):
+            response = self.client.get(branch.get_absolute_url())
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertIn(f'hx-get="{self._url(branch, job)}"', content)
+        self.assertIn('hx-trigger="every 5s"', content)
+
+    def test_branch_view_polls_while_a_job_is_running(self):
+        branch = make_branch('Running Poll', BranchStatusChoices.SYNCING)
+        job = make_job(branch, SyncBranchJob.Meta.name)
+        with patch('netbox_branching.utilities._get_rq_job_status', return_value='started'):
+            response = self.client.get(branch.get_absolute_url())
+        self.assertIn(f'hx-get="{self._url(branch, job)}"', response.content.decode())
+
+    def test_branch_view_does_not_poll_without_an_active_job(self):
+        branch = make_branch('Idle', BranchStatusChoices.READY)
+        make_job(branch, MergeBranchJob.Meta.name, status=JobStatusChoices.STATUS_COMPLETED)
+        response = self.client.get(branch.get_absolute_url())
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('hx-trigger="every 5s"', response.content.decode())
+
+    def test_branch_view_does_not_poll_a_stuck_branch(self):
+        branch = make_branch('Stuck Poll', BranchStatusChoices.MERGING)
+        make_job(branch, MergeBranchJob.Meta.name)
+        with patch('netbox_branching.utilities._get_rq_job_status', return_value=RQ_JOB_MISSING):
+            response = self.client.get(branch.get_absolute_url())
+        content = response.content.decode()
+        self.assertIn('Branch is stuck', content)
+        self.assertNotIn('hx-trigger="every 5s"', content)
+
+    def test_status_keeps_polling_while_the_job_runs(self):
+        branch = make_branch('Still Running', BranchStatusChoices.MERGING)
+        job = make_job(branch, MergeBranchJob.Meta.name)
+        with patch('netbox_branching.utilities._get_rq_job_status', return_value='started'):
+            response = self.client.get(self._url(branch, job))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('HX-Refresh', response.headers)
+        self.assertIn('hx-trigger="every 5s"', response.content.decode())
+        self.assertEqual(list(get_messages(response.wsgi_request)), [])
+
+    def test_status_reports_success_and_refreshes(self):
+        branch = make_branch('Merged OK', BranchStatusChoices.MERGED)
+        job = make_job(branch, MergeBranchJob.Meta.name, status=JobStatusChoices.STATUS_COMPLETED)
+        response = self.client.get(self._url(branch, job))
+        self.assertEqual(response.headers.get('HX-Refresh'), 'true')
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].level, SUCCESS)
+        self.assertIn(job.get_absolute_url(), str(messages[0]))
+
+    def test_status_reports_failure_with_the_job_error(self):
+        branch = make_branch('Merge Failed', BranchStatusChoices.READY)
+        job = make_job(branch, MergeBranchJob.Meta.name, status=JobStatusChoices.STATUS_ERRORED)
+        job.error = 'Duplicate <slug>'
+        job.save()
+        response = self.client.get(self._url(branch, job))
+        self.assertEqual(response.headers.get('HX-Refresh'), 'true')
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].level, ERROR)
+        self.assertIn('Duplicate &lt;slug&gt;', str(messages[0]))
+        self.assertIn(job.get_absolute_url(), str(messages[0]))
+
+    def test_status_ignores_a_job_belonging_to_another_branch(self):
+        branch = make_branch('Mine', BranchStatusChoices.READY)
+        other = make_branch('Theirs', BranchStatusChoices.READY)
+        job = make_job(other, MergeBranchJob.Meta.name, status=JobStatusChoices.STATUS_COMPLETED)
+        response = self.client.get(self._url(branch, job))
+        self.assertEqual(response.headers.get('HX-Refresh'), 'true')
+        self.assertEqual(list(get_messages(response.wsgi_request)), [])
+
+    def test_status_requires_view_permission(self):
+        branch = make_branch('Hidden', BranchStatusChoices.MERGING)
+        job = make_job(branch, MergeBranchJob.Meta.name)
+        self.client.force_login(User.objects.create_user(username='jobstatus_noperms'))
+        response = self.client.get(self._url(branch, job))
+        self.assertIn(response.status_code, (302, 403, 404))
 
 
 class ObjectValidationTestCase(FastTeardownTransactionTestCase):

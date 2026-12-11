@@ -33,6 +33,9 @@
 {% endblock %}
 {% block alerts %}
   {{ block.super }}
+  {% if active_job %}
+    {% include "netbox_branching/inc/branch_job_status.html" %}
+  {% endif %}
   {% if is_stuck %}
     <div class="alert alert-warning d-flex justify-content-between align-items-center"
          role="alert">

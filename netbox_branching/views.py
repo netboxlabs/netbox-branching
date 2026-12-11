@@ -4,13 +4,16 @@ from django.contrib import messages
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Count, Min, Q
-from django.shortcuts import redirect, render
+from django.http import HttpResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
 
 from core.choices import JobStatusChoices, ObjectChangeActionChoices
 from core.filtersets import ObjectChangeFilterSet
 from core.models import ObjectChange
 from extras.ui.panels import CustomFieldsPanel, TagsPanel
+from netbox.plugins import get_plugin_config
 from netbox.ui import layout
 from netbox.ui.breadcrumbs import Breadcrumb
 from netbox.ui.panels import CommentsPanel, PluginContentPanel
@@ -22,15 +25,30 @@ from . import filtersets, forms, tables
 from .choices import BranchStatusChoices
 from .constants import CONFLICTS_PREVIEW_LIMIT, QUERY_PARAM
 from .error_report import get_entry_message, get_merge_recommendations
-from .jobs import MergeBranchJob, MigrateBranchJob, RevertBranchJob, SyncBranchJob
+from .jobs import MergeBranchJob, MigrateBranchJob, ProvisionBranchJob, RevertBranchJob, SyncBranchJob
 from .models import Branch, ChangeDiff
 from .object_actions import BulkMigrate
 from .ui import panels
-from .utilities import get_branches_for_user, resolve_changes_summary
+from .utilities import get_branches_for_user, is_job_abandoned, resolve_changes_summary
 
 #
 # Branches
 #
+
+BRANCH_JOB_NAMES = tuple(
+    cls.Meta.name for cls in (ProvisionBranchJob, SyncBranchJob, MergeBranchJob, RevertBranchJob, MigrateBranchJob)
+)
+
+
+def _get_active_job(branch):
+    """
+    Return the branch's most recent operation job if it is still pending or running, else None.
+    """
+    job = branch.jobs.filter(name__in=BRANCH_JOB_NAMES).order_by('created').last()
+    grace_period = get_plugin_config('netbox_branching', 'stuck_job_grace_period') or 0
+    if job is None or is_job_abandoned(job, grace_period):
+        return None
+    return job
 
 
 class BranchListView(generic.ObjectListView):
@@ -84,6 +102,7 @@ class BranchView(generic.ObjectView):
         recovery_status = BranchStatusChoices.RECOVERY_STATUS.get(instance.status)
 
         return {
+            'active_job': None if is_stuck else _get_active_job(instance),
             'is_stuck': is_stuck,
             'stuck_job': stuck_job,
             'recovery_status': recovery_status,
@@ -98,6 +117,48 @@ class BranchView(generic.ObjectView):
                 and last_merge_job.status == JobStatusChoices.STATUS_ERRORED
             ),
         }
+
+
+@register_model_view(Branch, 'job-status')
+class BranchJobStatusView(generic.ObjectView):
+    """
+    HTMX fragment polled by the branch view while a branch job runs. Once the job finishes, its
+    outcome is flashed as a message and the page is refreshed to reflect the branch's new state.
+    """
+
+    queryset = Branch.objects.all()
+    template_name = 'netbox_branching/inc/branch_job_status.html'
+
+    def get(self, request, **kwargs):
+        branch = get_object_or_404(self.queryset, **kwargs)
+        job_id = request.GET.get('job', '')
+        job = branch.jobs.filter(name__in=BRANCH_JOB_NAMES, pk=job_id).first() if job_id.isdigit() else None
+        grace_period = get_plugin_config('netbox_branching', 'stuck_job_grace_period') or 0
+        if job is not None and not is_job_abandoned(job, grace_period):
+            return render(request, self.template_name, {'object': branch, 'active_job': job})
+
+        if job is not None and job.status == JobStatusChoices.STATUS_COMPLETED:
+            messages.success(
+                request,
+                format_html(
+                    _('<a href="{url}">{name}</a> job for {branch} completed successfully.'),
+                    url=job.get_absolute_url(),
+                    name=job.name,
+                    branch=branch,
+                ),
+            )
+        elif job is not None and job.status in (JobStatusChoices.STATUS_ERRORED, JobStatusChoices.STATUS_FAILED):
+            messages.error(
+                request,
+                format_html(
+                    _('<a href="{url}">{name}</a> job for {branch} failed: {error}'),
+                    url=job.get_absolute_url(),
+                    name=job.name,
+                    branch=branch,
+                    error=job.error or job.get_status_display(),
+                ),
+            )
+        return HttpResponse(headers={'HX-Refresh': 'true'})
 
 
 @register_model_view(Branch, 'edit')
