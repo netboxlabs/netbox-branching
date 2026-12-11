@@ -1180,10 +1180,11 @@ class Branch(JobsMixin, PrimaryModel):
         except Exception as e:
             if err_message := str(e):
                 logger.error(err_message)
-            # Disconnect signal receiver & restore original branch status
-            post_save.disconnect(handler, sender=ObjectChange_)
+            # Restore original branch status
             Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.READY)
             raise
+        finally:
+            post_save.disconnect(handler, sender=ObjectChange_)
 
         # Update the Branch's status to "merged"
         logger.debug(f'Setting branch status to {BranchStatusChoices.MERGED}')
@@ -1200,9 +1201,6 @@ class Branch(JobsMixin, PrimaryModel):
         post_merge.send(sender=self.__class__, branch=self, user=user)
 
         logger.info('Merging completed')
-
-        # Disconnect the signal receiver
-        post_save.disconnect(handler, sender=ObjectChange_)
 
     merge.alters_data = True
 
@@ -1255,10 +1253,11 @@ class Branch(JobsMixin, PrimaryModel):
         except Exception as e:
             if err_message := str(e):
                 logger.error(err_message)
-            # Disconnect signal receiver & restore original branch status
-            post_save.disconnect(handler, sender=ObjectChange_)
+            # Restore original branch status
             Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.MERGED)
             raise
+        finally:
+            post_save.disconnect(handler, sender=ObjectChange_)
 
         # Update the Branch's status to "ready"
         logger.debug(f'Setting branch status to {BranchStatusChoices.READY}')
@@ -1276,9 +1275,6 @@ class Branch(JobsMixin, PrimaryModel):
         post_revert.send(sender=self.__class__, branch=self, user=user)
 
         logger.info('Reversion completed')
-
-        # Disconnect the signal receiver
-        post_save.disconnect(handler, sender=ObjectChange_)
 
     revert.alters_data = True
 
