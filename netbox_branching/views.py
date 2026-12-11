@@ -11,6 +11,7 @@ from core.choices import JobStatusChoices, ObjectChangeActionChoices
 from core.filtersets import ObjectChangeFilterSet
 from core.models import ObjectChange
 from extras.ui.panels import CustomFieldsPanel, TagsPanel
+from netbox.object_actions import BulkExport
 from netbox.ui import layout
 from netbox.ui.breadcrumbs import Breadcrumb
 from netbox.ui.panels import CommentsPanel, PluginContentPanel
@@ -742,6 +743,7 @@ class ChangeDiffListView(generic.ObjectListView):
     filterset = filtersets.ChangeDiffFilterSet
     filterset_form = forms.ChangeDiffFilterForm
     table = tables.ChangeDiffTable
+    actions = (BulkExport,)
 
 
 @register_model_view(ChangeDiff)
