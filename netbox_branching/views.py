@@ -40,15 +40,72 @@ BRANCH_JOB_NAMES = tuple(
 )
 
 
+# Session key holding the pks of jobs the user enqueued whose outcome has not been reported yet
+TRACKED_JOBS_SESSION_KEY = 'netbox_branching_tracked_jobs'
+
+
+def _is_job_active(job):
+    grace_period = get_plugin_config('netbox_branching', 'stuck_job_grace_period') or 0
+    return not is_job_abandoned(job, grace_period)
+
+
 def _get_active_job(branch):
     """
     Return the branch's most recent operation job if it is still pending or running, else None.
     """
     job = branch.jobs.filter(name__in=BRANCH_JOB_NAMES).order_by('created').last()
-    grace_period = get_plugin_config('netbox_branching', 'stuck_job_grace_period') or 0
-    if job is None or is_job_abandoned(job, grace_period):
+    if job is None or not _is_job_active(job):
         return None
     return job
+
+
+def _track_job(request, job):
+    """
+    Remember a job the user just enqueued so its outcome is reported even if it ends before the branch page loads.
+    """
+    tracked = request.session.get(TRACKED_JOBS_SESSION_KEY, [])
+    request.session[TRACKED_JOBS_SESSION_KEY] = [*tracked, job.pk]
+
+
+def _untrack_job(request, job):
+    tracked = request.session.get(TRACKED_JOBS_SESSION_KEY, [])
+    if job.pk in tracked:
+        request.session[TRACKED_JOBS_SESSION_KEY] = [pk for pk in tracked if pk != job.pk]
+
+
+def _report_job_outcome(request, branch, job):
+    """
+    Flash the outcome of a finished branch job.
+    """
+    _untrack_job(request, job)
+    context = {'url': job.get_absolute_url(), 'name': job.name, 'branch': branch}
+    if job.status == JobStatusChoices.STATUS_COMPLETED:
+        if (job.data or {}).get('dry_run'):
+            message = _('<a href="{url}">{name}</a> dry run for {branch} completed; no changes were committed.')
+        else:
+            message = _('<a href="{url}">{name}</a> job for {branch} completed successfully.')
+        messages.success(request, format_html(message, **context))
+    elif job.status in (JobStatusChoices.STATUS_ERRORED, JobStatusChoices.STATUS_FAILED):
+        messages.error(
+            request,
+            format_html(
+                _('<a href="{url}">{name}</a> job for {branch} failed: {error}'),
+                error=job.error or job.get_status_display(),
+                **context,
+            ),
+        )
+
+
+def _report_tracked_jobs(request, branch):
+    """
+    Report any finished jobs the user enqueued on this branch which the status poll never saw end.
+    """
+    tracked = request.session.get(TRACKED_JOBS_SESSION_KEY)
+    if not tracked:
+        return
+    for job in branch.jobs.filter(name__in=BRANCH_JOB_NAMES, pk__in=tracked).order_by('created'):
+        if not _is_job_active(job):
+            _report_job_outcome(request, branch, job)
 
 
 class BranchListView(generic.ObjectListView):
@@ -101,8 +158,12 @@ class BranchView(generic.ObjectView):
         stuck_job, is_stuck = instance.check_stuck()
         recovery_status = BranchStatusChoices.RECOVERY_STATUS.get(instance.status)
 
+        active_job = None if is_stuck else _get_active_job(instance)
+        if active_job is None:
+            _report_tracked_jobs(request, instance)
+
         return {
-            'active_job': None if is_stuck else _get_active_job(instance),
+            'active_job': active_job,
             'is_stuck': is_stuck,
             'stuck_job': stuck_job,
             'recovery_status': recovery_status,
@@ -133,31 +194,10 @@ class BranchJobStatusView(generic.ObjectView):
         branch = get_object_or_404(self.queryset, **kwargs)
         job_id = request.GET.get('job', '')
         job = branch.jobs.filter(name__in=BRANCH_JOB_NAMES, pk=job_id).first() if job_id.isdigit() else None
-        grace_period = get_plugin_config('netbox_branching', 'stuck_job_grace_period') or 0
-        if job is not None and not is_job_abandoned(job, grace_period):
+        if job is not None and _is_job_active(job):
             return render(request, self.template_name, {'object': branch, 'active_job': job})
-
-        if job is not None and job.status == JobStatusChoices.STATUS_COMPLETED:
-            messages.success(
-                request,
-                format_html(
-                    _('<a href="{url}">{name}</a> job for {branch} completed successfully.'),
-                    url=job.get_absolute_url(),
-                    name=job.name,
-                    branch=branch,
-                ),
-            )
-        elif job is not None and job.status in (JobStatusChoices.STATUS_ERRORED, JobStatusChoices.STATUS_FAILED):
-            messages.error(
-                request,
-                format_html(
-                    _('<a href="{url}">{name}</a> job for {branch} failed: {error}'),
-                    url=job.get_absolute_url(),
-                    name=job.name,
-                    branch=branch,
-                    error=job.error or job.get_status_display(),
-                ),
-            )
+        if job is not None:
+            _report_job_outcome(request, branch, job)
         return HttpResponse(headers={'HX-Refresh': 'true'})
 
 
@@ -506,7 +546,8 @@ class BranchSyncView(BaseBranchActionView):
 
     def do_action(self, branch, request, form):
         # Enqueue a background job to sync the Branch
-        SyncBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        job = SyncBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        _track_job(request, job)
         messages.success(request, _('Syncing of branch {branch} in progress').format(branch=branch))
 
         return redirect(branch.get_absolute_url())
@@ -526,7 +567,8 @@ class BranchMergeView(BaseBranchActionView):
         branch.save()
 
         # Enqueue a background job to merge the Branch
-        MergeBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        job = MergeBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        _track_job(request, job)
         messages.success(request, _('Merging of branch {branch} in progress').format(branch=branch))
 
         return redirect(branch.get_absolute_url())
@@ -540,7 +582,8 @@ class BranchRevertView(BaseBranchActionView):
 
     def do_action(self, branch, request, form):
         # Enqueue a background job to revert the Branch
-        RevertBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        job = RevertBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        _track_job(request, job)
         messages.success(request, _('Reverting branch {branch}').format(branch=branch))
 
         return redirect(branch.get_absolute_url())
@@ -638,7 +681,8 @@ class BranchMigrateView(generic.ObjectView):
             messages.error(request, _('The branch is not ready to be migrated.'))
         elif form.is_valid():
             # Enqueue a background job to migrate the Branch
-            MigrateBranchJob.enqueue(instance=branch, user=request.user)
+            job = MigrateBranchJob.enqueue(instance=branch, user=request.user)
+            _track_job(request, job)
             messages.success(request, _('Migration of branch {branch} in progress').format(branch=branch))
             return redirect(branch.get_absolute_url())
 
