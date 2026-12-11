@@ -230,6 +230,37 @@ class MainSideConflictTestCase(FastTeardownTransactionTestCase):
         self.assertEqual(diff.current['description'], 'main-desc')
         self.assertEqual(diff.conflicts, ['description'])
 
+    def test_conflict_recorded_for_field_changed_and_reverted_in_branch(self):
+        """
+        Merge replays every branch change, so a field the branch changed and changed back
+        still overwrites main's edit to it and must be reported as a conflict.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='Site 7', slug='site-7', description='original', status='active')
+        site_id = site.pk
+
+        branch = provision_branch(user=self.user, name='Branch 7')
+
+        with activate_branch(branch), event_tracking(self.request):
+            for description in ('branch-temp', 'original'):
+                branch_site = Site.objects.get(pk=site_id)
+                branch_site.snapshot()
+                branch_site.description = description
+                branch_site.save()
+
+        diff = self._get_diff(branch, site_id)
+        self.assertEqual(diff.touched_fields, ['description'])
+        self.assertIsNone(diff.conflicts)
+
+        with event_tracking(self.request):
+            main_site = Site.objects.get(pk=site_id)
+            main_site.snapshot()
+            main_site.description = 'main-edit'
+            main_site.status = 'staging'
+            main_site.save()
+
+        self.assertEqual(self._get_diff(branch, site_id).conflicts, ['description'])
+
     def test_no_conflict_for_main_change_to_unrelated_field(self):
         with event_tracking(self.request):
             site = Site.objects.create(name='Site 2', slug='site-2', description='original', status='active')
