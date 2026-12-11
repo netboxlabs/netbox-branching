@@ -2627,11 +2627,6 @@ class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
 
     MERGE_STRATEGY = BranchMergeStrategyChoices.ITERATIVE
 
-    @unittest.expectedFailure
-    def test_merge_component_of_device_moved_in_main_synced(self):
-        """Iterative replays the component's logged create, whose cached fields predate the sync. Refs: #743"""
-        super().test_merge_component_of_device_moved_in_main_synced()
-
 
 class DiffForMergeTests(SimpleTestCase):
     """
