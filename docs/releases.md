@@ -1,5 +1,41 @@
 # Change Log
 
+## v1.2.5
+
+### Bug Fixes
+
+* [#690](https://github.com/netboxlabs/netbox-branching/issues/690) - Populate fields set by `pre_save()`, such as `last_updated`, when replaying changes
+* [#721](https://github.com/netboxlabs/netbox-branching/issues/721) - Free unique values swapped between objects when merging, reverting or syncing a branch
+* [#739](https://github.com/netboxlabs/netbox-branching/issues/739) - Fix squash revert of an interface created with an existing MAC address as its primary
+* [#740](https://github.com/netboxlabs/netbox-branching/issues/740) - Don't replay counter cache fields when merging, syncing or reverting a branch
+* [#743](https://github.com/netboxlabs/netbox-branching/issues/743) - Refresh cached fields on squashed creates from the branch, so components of a moved device keep the correct site, location and rack
+
+---
+
+## v1.2.4
+
+### Bug Fixes
+
+* [#683](https://github.com/netboxlabs/netbox-branching/issues/683) - Document that open branches must be merged before an existing model becomes branchable
+* [#705](https://github.com/netboxlabs/netbox-branching/issues/705) - Handle the renamed tag object type column in migration 0006 when upgrading from v0.6.x
+* [#711](https://github.com/netboxlabs/netbox-branching/issues/711) - Preserve generated columns when provisioning a branch
+* [#713](https://github.com/netboxlabs/netbox-branching/issues/713) - Limit how many conflicts the sync and merge pages and API list, to keep them fast for branches with many conflicts
+* [#728](https://github.com/netboxlabs/netbox-branching/issues/728) - Copy the tables of models made branchable by a plugin resolver into new branches
+* [#731](https://github.com/netboxlabs/netbox-branching/issues/731) - Don't look up objects created in an unmerged branch in main on the Diff tab and Change Diff page
+* [#732](https://github.com/netboxlabs/netbox-branching/issues/732) - Skip tables missing from main when provisioning a branch
+
+---
+
+## v1.2.3
+
+### Bug Fixes
+
+* [#675](https://github.com/netboxlabs/netbox-branching/issues/675) - Fix script execution via the REST API failing to resolve the active branch on NetBox v4.7
+* [#684](https://github.com/netboxlabs/netbox-branching/issues/684) - Drop schema-local foreign keys when applying a CREATE during a squash merge
+* [#688](https://github.com/netboxlabs/netbox-branching/issues/688) - Replay fields touched by any collapsed update during a squash merge
+
+---
+
 ## v1.2.2
 
 ### Bug Fixes

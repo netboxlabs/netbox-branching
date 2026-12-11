@@ -1,5 +1,6 @@
 import json
 import uuid
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
@@ -352,6 +353,19 @@ class BranchConflictAPITestMixin:
         data = json.loads(response.content)
         self.assertEqual(len(data['conflicts']), 2)
 
+    def test_conflict_response_is_limited(self):
+        branch = self.make_branch()
+        for i in range(3):
+            self.make_conflict(branch, slug_suffix=f'-{i}')
+
+        with patch('netbox_branching.api.views.CONFLICTS_PREVIEW_LIMIT', 2):
+            response = self.client.post(self.get_url(branch.pk), **self.header)
+
+        self.assertEqual(response.status_code, 409)
+        data = json.loads(response.content)
+        self.assertEqual(data['conflict_count'], 3)
+        self.assertEqual(len(data['conflicts']), 2)
+
 
 class BranchSyncAPITestCase(BranchConflictAPITestMixin, BaseBranchAPITestCase, TestCase):
     # The sync/merge/revert endpoints enqueue an AsyncJob; the job itself does
@@ -416,6 +430,8 @@ class ChangeDiffSerializerTestCase(BaseAPITestCase, FastTeardownTransactionTestC
         result = json.loads(response.content)['results'][0]
         self.assertIn('diff', result)
         self.assertEqual(result['diff'], {'original': {}, 'modified': {}, 'current': {}})
+        # The object isn't in main until the branch is merged
+        self.assertIsNone(result['object'])
 
     def test_changediff_list_update_action(self):
         """

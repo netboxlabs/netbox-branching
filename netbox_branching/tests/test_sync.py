@@ -17,8 +17,10 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import connections
 from django.test import RequestFactory
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 
 from core.models import ObjectChange as CoreObjectChange
+from dcim.choices import CableProfileChoices
 from dcim.models import (
     Cable,
     CablePath,
@@ -27,6 +29,7 @@ from dcim.models import (
     DeviceType,
     FrontPort,
     Interface,
+    InterfaceTemplate,
     Manufacturer,
     Platform,
     PortMapping,
@@ -39,14 +42,14 @@ from extras.models import Tag
 from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchMergeStrategyChoices, BranchStatusChoices
 from netbox_branching.models import Branch, ChangeDiff
-from netbox_branching.tests.utils import FastTeardownTransactionTestCase, provision_branch
+from netbox_branching.tests.utils import CableTestMixin, FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import activate_branch
 from utilities.exceptions import AbortTransaction
 
 User = get_user_model()
 
 
-class SyncTestCase(FastTeardownTransactionTestCase):
+class SyncTestCase(CableTestMixin, FastTeardownTransactionTestCase):
     """
     Test cases for Branch sync functionality.
 
@@ -161,6 +164,39 @@ class SyncTestCase(FastTeardownTransactionTestCase):
 
         branch.refresh_from_db()
         self.assertGreater(branch.last_sync, initial_last_sync)
+
+    def test_sync_create_populates_last_updated(self):
+        """A CREATE synced from main, whose change data has no last_updated by default, is dated in the branch."""
+        branch = self._create_and_provision_branch()
+
+        with event_tracking(self._make_request()):
+            site = Site.objects.create(name='Brand New', slug='brand-new')
+        change = branch.get_unsynced_changes().get(changed_object_id=site.pk, action='create')
+        self.assertNotIn('last_updated', change.postchange_data)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            synced = Site.objects.get(pk=site.pk)
+        self.assertEqual(synced.created, parse_datetime(change.postchange_data['created']))
+        self.assertEqual(synced.last_updated, change.time)
+
+    def test_sync_counter_cache_in_create(self):
+        """A CREATE whose recorded data already counts its children doesn't double the counter when synced."""
+        branch = self._create_and_provision_branch()
+        tag = Tag.objects.create(name='Counter Tag', slug='counter-tag')
+
+        # Tagging in the same request rewrites the CREATE's postchange_data with the current counter value.
+        with event_tracking(self._make_request()):
+            device_type = DeviceType.objects.create(manufacturer=self.manufacturer, model='DT2', slug='dt2')
+            InterfaceTemplate.objects.create(device_type=device_type, name='eth0', type='1000base-t')
+            device_type = DeviceType.objects.get(pk=device_type.pk)
+            device_type.tags.add(tag)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self.assertEqual(DeviceType.objects.get(pk=device_type.pk).interface_template_count, 1)
 
     # -------------------------------------------------------------------------
     # Conflict / concurrent modification scenarios
@@ -1298,72 +1334,226 @@ class SyncTestCase(FastTeardownTransactionTestCase):
         branch.refresh_from_db()
         self.assertGreater(branch.last_sync, initial_last_sync)
 
+    def test_sync_virtual_chassis_position_swap(self):
+        """
+        Members swapping positions in main the way the virtual chassis edit view does it: the positions are freed
+        by an unlogged queryset update, so main's changelog holds only two UPDATEs that collide with each other.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='VC Site', slug='vc-site')
+            vc = VirtualChassis.objects.create(name='Test VC')
+            device1 = Device.objects.create(
+                name='Member 1',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=1,
+            )
+            device2 = Device.objects.create(
+                name='Member 2',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=2,
+            )
+
+        branch = self._create_and_provision_branch()
+
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+        with event_tracking(request):
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self.assertEqual(Device.objects.get(pk=device1.pk).vc_position, 2)
+            self.assertEqual(Device.objects.get(pk=device2.pk).vc_position, 1)
+
+    def test_sync_virtual_chassis_position_swap_touched_member(self):
+        """
+        Members the branch has edited are freed by the replayed swap; the synthetic sync changes must still log their
+        original positions, so the branch merges and reverts cleanly.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='VC Site', slug='vc-site')
+            vc = VirtualChassis.objects.create(name='Test VC')
+            device1 = Device.objects.create(
+                name='Member 1',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=1,
+            )
+            device2 = Device.objects.create(
+                name='Member 2',
+                site=site,
+                device_type=self.device_type,
+                role=self.device_role,
+                virtual_chassis=vc,
+                vc_position=2,
+            )
+
+        branch = self._create_and_provision_branch(merge_strategy=BranchMergeStrategyChoices.ITERATIVE)
+        with activate_branch(branch), event_tracking(self.request):
+            for member in Device.objects.filter(pk__in=(device1.pk, device2.pk)):
+                member.snapshot()
+                member.description = 'Edited in branch'
+                member.save()
+
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+        with event_tracking(request):
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        branch.sync(user=self.user, commit=True)
+
+        device_type = ContentType.objects.get_for_model(Device)
+        for device, pre, post in ((device1, 1, 2), (device2, 2, 1)):
+            sync_change = (
+                CoreObjectChange.objects.using(branch.connection_name)
+                .filter(changed_object_type=device_type, changed_object_id=device.pk)
+                .latest('pk')
+            )
+            self.assertEqual(sync_change.prechange_data['vc_position'], pre)
+            self.assertEqual(sync_change.postchange_data['vc_position'], post)
+
+        branch.merge(user=self.user, commit=True)
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual((device1.vc_position, device2.vc_position), (2, 1))
+        self.assertEqual(device2.description, 'Edited in branch')
+
+        # Undoing the synthetic sync changes restores the positions the branch had before the sync
+        branch.revert(user=self.user, commit=True)
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual((device1.vc_position, device2.vc_position), (1, 2))
+        self.assertEqual(device2.description, '')
+
     # -------------------------------------------------------------------------
     # Cable path scenarios
     # -------------------------------------------------------------------------
 
-    def test_sync_cable_path_recalculation(self):
+    def test_sync_cable_create(self):
         """
-        Test that cable paths are populated in the branch after syncing a cable
-        that was created in main.
+        Sync a cable created in main into the branch.
 
-        Sync applies changes iteratively, so the Cable CREATE → CableTermination
-        CREATEs → Cable UPDATE sequence from main is replayed in the branch,
-        allowing trace_paths to fire and create the CablePath records.
-        Refs: #150
+        Sync applies changes iteratively, so the Cable CREATE → CableTermination CREATEs →
+        Cable UPDATE sequence from main is replayed in the branch, allowing trace_paths to fire
+        and create the CablePath records. Refs: #150
         """
-        # Create devices and interfaces in main before branch provisioning
-        with event_tracking(self.request):
-            site = Site.objects.create(name='Cable Site', slug='cable-site')
-            device_a = Device.objects.create(
-                name='Device A',
-                site=site,
-                device_type=self.device_type,
-                role=self.device_role,
-            )
-            device_b = Device.objects.create(
-                name='Device B',
-                site=site,
-                device_type=self.device_type,
-                role=self.device_role,
-            )
-            interface_a = Interface.objects.create(device=device_a, name='eth0', type='1000base-t')
-            interface_b = Interface.objects.create(device=device_b, name='eth0', type='1000base-t')
-        interface_a_id = interface_a.id
-        interface_b_id = interface_b.id
-
-        # Create branch (no cable yet)
+        ports = self._create_interfaces()
         branch = self._create_and_provision_branch()
         initial_last_sync = branch.last_sync
 
-        # Verify no cable paths in branch before sync
+        cable = self._connect([ports.a1], [ports.b1])
         with activate_branch(branch):
             self.assertEqual(CablePath.objects.count(), 0)
 
-        # In main: create a cable connecting the two interfaces
-        with event_tracking(self.request):
-            cable = Cable(
-                a_terminations=[Interface.objects.get(id=interface_a_id)],
-                b_terminations=[Interface.objects.get(id=interface_b_id)],
-            )
-            cable.save()
-            cable_id = cable.id
-
-        # Verify cable paths exist in main (sanity check)
-        self.assertEqual(CablePath.objects.count(), 2)
-
-        # Sync: applies cable creation (and path recalculation) to branch
         branch.sync(user=self.user, commit=True)
 
-        # After sync: cable and cable paths should exist in branch
         with activate_branch(branch):
-            self.assertTrue(Cable.objects.filter(id=cable_id).exists())
-            self.assertEqual(
-                CablePath.objects.count(), 2, 'Cable paths not populated in branch after sync (#150 regression)'
-            )
+            self._assert_connected(cable, ports.a1, ports.b1)
+            self.assertEqual(CablePath.objects.count(), 2)
 
         branch.refresh_from_db()
         self.assertGreater(branch.last_sync, initial_last_sync)
+
+    def test_sync_cable_delete(self):
+        """Sync the deletion of a cable from main into the branch."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        self._delete_cable(cable)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self.assertFalse(Cable.objects.filter(id=cable.id).exists())
+            self._assert_terminations(cable)
+            self._assert_endpoint(ports.a1)
+            self._assert_endpoint(ports.b1)
+            self.assertEqual(CablePath.objects.count(), 0)
+
+    def test_sync_cable_move_both_ends(self):
+        """Sync the move of both ends of a cable to other interfaces from main into the branch."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        self._edit_cable(cable, a_terminations=[ports.a2], b_terminations=[ports.b2])
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self._assert_connected(cable, ports.a2, ports.b2)
+            self._assert_endpoint(ports.a1)
+            self._assert_endpoint(ports.b1)
+            self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_sync_cable_clear_end(self):
+        """Sync the detachment of one end of a cable from main into the branch."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        self._edit_cable(cable, b_terminations=[])
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self._assert_terminations(cable, a=[(ports.a1, None, None)])
+            self._assert_endpoint(ports.a1, cable=cable, end='A', peers=[])
+            self._assert_endpoint(ports.b1)
+            self.assertEqual(CablePath.objects.count(), 1)
+
+    def test_sync_cable_set_profile(self):
+        """Sync the assignment of a profile to an existing cable from main into the branch."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        self._edit_cable(cable, profile=CableProfileChoices.SINGLE_1C1P)
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self.assertEqual(Cable.objects.get(id=cable.id).profile, CableProfileChoices.SINGLE_1C1P)
+            self._assert_connected(cable, ports.a1, ports.b1, connector=1, positions=[1])
+            self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_sync_cable_reorder_terminations(self):
+        """Sync the swap of a 2C1P trunk cable's A-end terminations from main into the branch."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1, ports.a2], [ports.b1, ports.b2], profile=CableProfileChoices.TRUNK_2C1P)
+        branch = self._create_and_provision_branch()
+
+        self._edit_cable(cable, a_terminations=[ports.a2, ports.a1])
+
+        branch.sync(user=self.user, commit=True)
+
+        with activate_branch(branch):
+            self._assert_trunk(cable, [ports.a2, ports.a1], [ports.b1, ports.b2])
+            self.assertEqual(CablePath.objects.count(), 4)
 
     # -------------------------------------------------------------------------
     # Front/rear port mapping scenario
