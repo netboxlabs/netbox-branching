@@ -3,6 +3,7 @@ import json
 import logging
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, cached_property
 
@@ -49,6 +50,9 @@ RQ_PENDING_STATUSES = ('queued', 'deferred', 'scheduled')
 # DATABASES.keys() is static. Memory overhead is negligible (string references only).
 _branch_connections_tracker = Local(thread_critical=False)
 
+# Removed models created by the migrations being applied to a branch (see creating_removed_models())
+_created_removed_models = ContextVar('created_removed_models', default=frozenset())
+
 __all__ = (
     'DELETED',
     'ActiveBranchContextManager',
@@ -61,6 +65,7 @@ __all__ = (
     'activate_branch',
     'clear_mptt_fields',
     'close_old_branch_connections',
+    'creating_removed_models',
     'deactivate_branch',
     'diff_for_merge',
     'full_clean_with_file_check',
@@ -70,9 +75,11 @@ __all__ = (
     'get_tables_to_replicate',
     'is_api_request',
     'is_job_abandoned',
+    'is_removed_model',
     'record_applied_change',
     'register_branching_resolver',
     'register_objectchange_field_migrator',
+    'removed_model_in_branch',
     'resolve_changes_summary',
     'strip_schema_local_references',
     'supports_branching',
@@ -242,6 +249,60 @@ def register_branching_resolver(resolver):
     if not callable(resolver):
         raise TypeError('Branching resolver must be callable')
     _branching_resolvers.append(resolver)
+
+
+def is_removed_model(model):
+    """
+    Return True if the given model is a historical (migration state) model with no counterpart in the live app registry.
+    """
+    from django.apps import apps as live_apps
+
+    # ModelState.render() sets this module on every historical model
+    if model.__module__ != '__fake__':
+        return False
+    try:
+        live_apps.get_model(model._meta.app_label, model._meta.model_name)
+    except LookupError:
+        return True
+    return False
+
+
+@contextmanager
+def creating_removed_models(migrations):
+    """
+    Record the removed models (see is_removed_model()) which the given migrations create, so that a branch being
+    migrated creates and uses them within its own schema.
+    """
+    from django.apps import apps as live_apps
+    from django.db.migrations.operations import CreateModel
+
+    labels = set()
+    for migration in migrations:
+        for operation in migration.operations:
+            if isinstance(operation, CreateModel):
+                try:
+                    live_apps.get_model(migration.app_label, operation.name)
+                except LookupError:
+                    labels.add((migration.app_label, operation.name_lower))
+    token = _created_removed_models.set(frozenset(labels))
+    try:
+        yield
+    finally:
+        _created_removed_models.reset(token)
+
+
+def removed_model_in_branch(model, connection_name, schema_name):
+    """
+    Return True if a removed model is created by the migrations being applied to the branch, or its table already
+    exists in the branch schema (e.g. copied there when the branch was provisioned).
+    """
+    if (model._meta.app_label, model._meta.model_name) in _created_removed_models.get():
+        return True
+    with connections[connection_name].cursor() as cursor:
+        cursor.execute(
+            'SELECT 1 FROM pg_tables WHERE schemaname = %s AND tablename = %s', [schema_name, model._meta.db_table]
+        )
+        return cursor.fetchone() is not None
 
 
 def supports_branching(model):

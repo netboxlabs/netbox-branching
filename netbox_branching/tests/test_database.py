@@ -13,16 +13,24 @@ surface as confusing routing errors. The tests here pin down the contracts of
 each primitive in isolation so regressions can be diagnosed quickly.
 """
 
+from unittest.mock import patch
+
+from django.db import connections, migrations, models
+from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.state import ProjectState
 from django.test import TestCase, override_settings
 
 from dcim.models import Site
 from netbox_branching.contextvars import active_branch
 from netbox_branching.database import BranchAwareRouter
 from netbox_branching.models import Branch
+from netbox_branching.models.branches import _fake_for_branch
 from netbox_branching.utilities import (
     DynamicSchemaDict,
     _get_tracked_branch_aliases,
+    activate_branch,
     close_old_branch_connections,
+    creating_removed_models,
     track_branch_connection,
 )
 
@@ -211,3 +219,165 @@ class BranchConnectionTrackingTestCase(TestCase):
         finally:
             _get_tracked_branch_aliases().clear()
             _get_tracked_branch_aliases().update(saved)
+
+
+class RemovedModelMigrationTestCase(TestCase):
+    """
+    A model created and later deleted within an app's migration history is absent from the live
+    registry and has no ObjectType. Migrating a branch must create, use and drop its table in the
+    branch schema, just as on main.
+    """
+
+    def setUp(self):
+        self.branch = Branch(name='Removed Model Branch')
+        self.connection = connections[self.branch.connection_name]
+        self.addCleanup(self.connection.close)
+        # The branch connection sits outside the test transaction, so drop the schema explicitly
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'CREATE SCHEMA "{self.branch.schema_name}"')
+        self.addCleanup(self._drop_schema)
+
+    def _drop_schema(self):
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'DROP SCHEMA IF EXISTS "{self.branch.schema_name}" CASCADE')
+
+    def _table_exists(self, qualified_name):
+        with self.connection.cursor() as cursor:
+            cursor.execute('SELECT to_regclass(%s)', [qualified_name])
+            return cursor.fetchone()[0] is not None
+
+    @staticmethod
+    def _removed_model_state(name):
+        """Return a ProjectState holding a dcim model absent from the live registry."""
+        fields = [('id', models.BigAutoField(primary_key=True)), ('name', models.CharField(max_length=100))]
+        state = ProjectState()
+        migrations.CreateModel(name=name, fields=fields).state_forwards('dcim', state)
+        return state
+
+    def _apply(self, migration, state):
+        with (
+            activate_branch(self.branch),
+            creating_removed_models([migration]),
+            self.connection.schema_editor() as schema_editor,
+        ):
+            return migration.apply(state, schema_editor)
+
+    def test_removed_model_lives_in_branch_schema(self):
+        schema = self.branch.schema_name
+        seen = {}
+
+        def copy_rows(apps, schema_editor):
+            model = apps.get_model('dcim', 'TransientModel')
+            first, second = model.objects.create(name='Row 1'), model.objects.create(name='Row 2')
+            first.peers.add(second)
+            seen['db'] = model.objects.db
+            seen['through_db'] = model.peers.through.objects.db
+            with self.connection.cursor() as cursor:
+                cursor.execute(f'SELECT name FROM "{schema}".dcim_transientmodel ORDER BY name')
+                seen['rows'] = cursor.fetchall()
+                cursor.execute(f'SELECT count(*) FROM "{schema}".dcim_transientmodel_peers')
+                seen['peers'] = cursor.fetchone()[0]
+
+        # A plain (not change-logged) model with an auto-created M2M table
+        migration = migrations.Migration('9999_transient', 'dcim')
+        migration.operations = [
+            migrations.CreateModel(
+                name='TransientModel',
+                fields=[
+                    ('id', models.BigAutoField(primary_key=True)),
+                    ('name', models.CharField(max_length=100)),
+                    ('peers', models.ManyToManyField(to='dcim.transientmodel', symmetrical=False)),
+                ],
+            ),
+            migrations.RunPython(copy_rows, migrations.RunPython.noop),
+            migrations.DeleteModel(name='TransientModel'),
+        ]
+        self._apply(migration, ProjectState())
+
+        self.assertEqual(seen['db'], self.branch.connection_name)
+        self.assertEqual(seen['through_db'], self.branch.connection_name)
+        self.assertEqual(seen['rows'], [('Row 1',), ('Row 2',)])
+        self.assertEqual(seen['peers'], 1)
+        self.assertFalse(self._table_exists(f'"{schema}".dcim_transientmodel'))
+        self.assertFalse(self._table_exists('public.dcim_transientmodel'))
+
+    def test_removed_model_already_in_branch(self):
+        schema = self.branch.schema_name
+        seen = {}
+        # Same-named tables in both schemas; search_path would resolve either
+        with self.connection.cursor() as cursor:
+            for table, row in ((f'"{schema}".dcim_oldmodel', 'Branch'), ('public.dcim_oldmodel', 'Main')):
+                cursor.execute(f'CREATE TABLE {table} (id bigserial PRIMARY KEY, name varchar(100))')
+                cursor.execute(f'INSERT INTO {table} (name) VALUES (%s)', [row])
+        self.addCleanup(self._drop_public_table, 'dcim_oldmodel')
+
+        def read_rows(apps, schema_editor):
+            model = apps.get_model('dcim', 'OldModel')
+            seen['rows'] = list(model.objects.values_list('name', flat=True))
+
+        migration = migrations.Migration('9999_old', 'dcim')
+        migration.operations = [
+            migrations.RunPython(read_rows, migrations.RunPython.noop),
+            migrations.DeleteModel(name='OldModel'),
+        ]
+        self._apply(migration, self._removed_model_state('OldModel'))
+
+        self.assertEqual(seen['rows'], ['Branch'])
+        self.assertFalse(self._table_exists(f'"{schema}".dcim_oldmodel'))
+        self.assertTrue(self._table_exists('public.dcim_oldmodel'))
+
+    def test_removed_model_absent_from_branch_is_not_migrated(self):
+        # Created before the branch was provisioned but never copied into it; main has already dropped it
+        migration = migrations.Migration('9999_absent', 'dcim')
+        migration.operations = [migrations.DeleteModel(name='AbsentModel')]
+        state = self._removed_model_state('AbsentModel')
+        model = state.apps.get_model('dcim', 'AbsentModel')
+        with creating_removed_models([migration]):
+            self.assertFalse(
+                BranchAwareRouter().allow_migrate(
+                    self.branch.connection_name, 'dcim', model_name='absentmodel', model=model
+                )
+            )
+        self._apply(migration, state)
+
+    def test_branch_migrate_removed_model_deleted_then_recreated(self):
+        # The first delete must skip the absent table even though a later migration creates it again
+        schema = self.branch.schema_name
+        delete = migrations.Migration('0005_delete', 'dcim')
+        delete.operations = [migrations.DeleteModel(name='ReusedModel')]
+        create = migrations.Migration('0006_create', 'dcim')
+        create.operations = [
+            migrations.CreateModel(name='ReusedModel', fields=[('id', models.BigAutoField(primary_key=True))])
+        ]
+        delete_again = migrations.Migration('0008_delete', 'dcim')
+        delete_again.operations = [migrations.DeleteModel(name='ReusedModel')]
+        plan = [(delete, False), (create, False), (delete_again, False)]
+
+        self.branch.save(provision=False)
+        # Keep the recorder from falling back to main's django_migrations via search_path
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'CREATE TABLE "{schema}".django_migrations (LIKE public.django_migrations INCLUDING ALL)')
+        with (
+            patch.object(MigrationExecutor, 'migration_plan', return_value=plan),
+            patch.object(
+                MigrationExecutor, '_create_project_state', return_value=self._removed_model_state('ReusedModel')
+            ),
+        ):
+            self.branch.migrate(user=None)
+
+        self.assertFalse(self._table_exists(f'"{schema}".dcim_reusedmodel'))
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'SELECT name FROM "{schema}".django_migrations ORDER BY name')
+            self.assertEqual([row[0] for row in cursor.fetchall()], ['0005_delete', '0006_create', '0008_delete'])
+
+    def test_migration_creating_removed_model_is_still_faked(self):
+        # Running it would also run its RunPython/RunSQL against main's non-branchable tables
+        alter = migrations.AlterField(model_name='job', name='name', field=models.CharField(max_length=200))
+        create = migrations.CreateModel(name='GoneModel', fields=[('id', models.BigAutoField(primary_key=True))])
+        migration = migrations.Migration('9999_gone', 'core')
+        migration.operations = [create, alter, migrations.RunPython(migrations.RunPython.noop)]
+        self.assertTrue(_fake_for_branch(migration))
+
+    def _drop_public_table(self, table):
+        with self.connection.cursor() as cursor:
+            cursor.execute(f'DROP TABLE IF EXISTS public.{table}')
