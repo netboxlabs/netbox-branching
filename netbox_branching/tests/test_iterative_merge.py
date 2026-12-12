@@ -2692,6 +2692,73 @@ class BaseMergeTests(CableTestMixin):
         self.assertEqual(device.location_id, location_a.pk)
         self.assertFalse(Rack.objects.filter(pk=rack.pk).exists())
 
+    def test_revert_keeps_synced_rack_move(self):
+        """Reverting must not undo a rack move made in main and synced into the branch."""
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        location_a = Location.objects.create(site=site, name='Location A', slug='location-a')
+        location_b = Location.objects.create(site=site, name='Location B', slug='location-b')
+        rack = Rack.objects.create(site=site, location=location_a, name='Rack 1')
+        device = Device.objects.create(
+            name='Device 1',
+            site=site,
+            location=location_a,
+            rack=rack,
+            device_type=self.device_type,
+            role=self.device_role,
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(device, description='Branch edit')
+        # Moving the rack in main cascades its location to the device, in main and again on sync
+        self._edit(rack, location=location_b)
+        branch.sync(user=self.user, commit=True)
+
+        branch.merge(user=self.user, commit=True)
+        device.refresh_from_db()
+        self.assertEqual(device.description, 'Branch edit')
+        self.assertEqual(device.location_id, location_b.pk)
+
+        branch.revert(user=self.user, commit=True)
+        device.refresh_from_db()
+        self.assertEqual(device.description, '')
+        self.assertEqual(device.location_id, location_b.pk)
+        self.assertEqual(Rack.objects.get(pk=rack.pk).location_id, location_b.pk)
+
+    def test_merge_device_in_moved_location(self):
+        """Racks and devices follow a branch's move of their location to another site."""
+        site_a = Site.objects.create(name='Site A', slug='site-a')
+        site_b = Site.objects.create(name='Site B', slug='site-b')
+        location = Location.objects.create(site=site_a, name='Location 1', slug='location-1')
+        rack = Rack.objects.create(site=site_a, location=location, name='Rack 1')
+        device = Device.objects.create(
+            name='Device 1',
+            site=site_a,
+            location=location,
+            rack=rack,
+            device_type=self.device_type,
+            role=self.device_role,
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(device, description='Branch edit')
+            # Moving the location cascades its site to the rack and device without logging a change for them
+            self._edit(location, site=site_b)
+
+        branch.merge(user=self.user, commit=True)
+        device.refresh_from_db()
+        self.assertEqual(device.description, 'Branch edit')
+        self.assertEqual(device.site_id, site_b.pk)
+        self.assertEqual(Rack.objects.get(pk=rack.pk).site_id, site_b.pk)
+
+        branch.revert(user=self.user, commit=True)
+        device.refresh_from_db()
+        self.assertEqual(device.description, '')
+        self.assertEqual(device.site_id, site_a.pk)
+        self.assertEqual(Rack.objects.get(pk=rack.pk).site_id, site_a.pk)
+        self.assertEqual(Location.objects.get(pk=location.pk).site_id, site_a.pk)
+
 
 class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge using iterative merge strategy."""

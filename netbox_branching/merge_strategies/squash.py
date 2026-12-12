@@ -12,6 +12,7 @@ from django.core import serializers
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 
+from core.choices import ObjectChangeActionChoices
 from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
@@ -230,19 +231,46 @@ class SquashMergeStrategy(MergeStrategy):
                 yield row['pk'], row['fields']
 
     @staticmethod
+    def _get_merged_values(branch):
+        """
+        Return {(model label, pk): {field: value}} for each field the branch's last merge changed in main.
+        """
+        from ..choices import BranchEventTypeChoices
+
+        changes = branch.get_merged_changes().filter(action=ObjectChangeActionChoices.ACTION_UPDATE)
+        if last_revert := branch.events.filter(type=BranchEventTypeChoices.REVERTED).order_by('-time').first():
+            changes = changes.filter(time__gt=last_revert.time)
+
+        merged_values = defaultdict(dict)
+        changes = changes.select_related('changed_object_type').order_by('time', 'pk')
+        for change in changes.only('changed_object_type', 'changed_object_id', 'prechange_data', 'postchange_data'):
+            pre, post = change.prechange_data or {}, change.postchange_data or {}
+            key = ('.'.join(change.changed_object_type.natural_key()), change.changed_object_id)
+            merged_values[key].update({name: value for name, value in post.items() if pre.get(name) != value})
+        return merged_values
+
+    @staticmethod
     def _refresh_from_branch(branch, collapsed_changes, revert=False):
         """
         Take collapsed changes' fields from their current rows in the branch. Database triggers and queryset updates
         (e.g. a rack's location cascading to its devices) change rows without logging a change, so the last logged
-        values can be stale. An UPDATE leaves private fields to the destination, and takes an untouched field only
-        where main still holds the logged value (on merge) or the branch's value (on revert, so it is undone). Revert
-        refreshes only UPDATEs. Values derived from objects main changed after the last sync stay stale until the
-        branch is synced.
+        values can be stale. A merge refreshes an UPDATE only if it references a CREATE: replaying UPDATEs in order
+        fires their cascades again in main, but a collapsed CREATE's do not. An UPDATE leaves private fields to the
+        destination, and takes an untouched field only where main still holds the logged value (on merge), or where
+        the merge set it to the branch's value and main still holds it (on revert, so it is undone). Revert refreshes
+        only UPDATEs. Values derived from objects main changed after the last sync stay stale until the branch is
+        synced.
         """
-        actions = (ActionType.UPDATE,) if revert else (ActionType.CREATE, ActionType.UPDATE)
+        created = {key for key, c in collapsed_changes.items() if c.final_action == ActionType.CREATE}
+        merged_values = SquashMergeStrategy._get_merged_values(branch) if revert else {}
         by_model = defaultdict(dict)
+        get_refs = SquashMergeStrategy._get_fk_references
         for collapsed in collapsed_changes.values():
-            if collapsed.final_action in actions:
+            if collapsed.final_action == ActionType.UPDATE:
+                selected = revert or get_refs(collapsed.model_class, collapsed.postchange_data, created)
+            else:
+                selected = not revert and collapsed.final_action == ActionType.CREATE
+            if selected:
                 by_model[collapsed.model_class][collapsed.key[1]] = collapsed
 
         for model, changes in by_model.items():
@@ -263,8 +291,11 @@ class SquashMergeStrategy(MergeStrategy):
                             continue
                         if name not in collapsed.touched_fields:
                             # Otherwise main changed the field itself, so the branch's value must not replace it
-                            expected = value if revert else data[name]
-                            if main_rows.get(pk, {}).get(name) != expected:
+                            if main_rows.get(pk, {}).get(name) != (value if revert else data[name]):
+                                continue
+                            # Main also matches the branch where a sync carried main's own change into it
+                            merged = merged_values.get((collapsed.key[0], pk), {})
+                            if revert and (name not in merged or merged[name] != value):
                                 continue
                         collapsed.touched_fields.add(name)
                     data[name] = value
