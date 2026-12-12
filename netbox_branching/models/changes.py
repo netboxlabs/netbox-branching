@@ -359,7 +359,7 @@ class ChangeDiff(models.Model):
         """
         Record any conflicting changes between the modified and current object data.
 
-        ``original``, ``modified``, and ``current`` are each passed through any
+        ``original``, ``modified``, ``current`` and ``touched_fields`` are each passed through any
         registered ObjectChange field migrators before comparison so that a
         rename in one snapshot doesn't appear as a divergent key set.  Models
         without a registered migrator are compared as-is. Counter cache fields
@@ -381,7 +381,10 @@ class ChangeDiff(models.Model):
         conflicts = None
         if self.action == ObjectChangeActionChoices.ACTION_UPDATE:
             # Merge replays every branch change, so a field changed and changed back still writes to main
+            # Touched names were recorded when each change was made, so migrate them like the snapshots
             touched = set(self.touched_fields or ())
+            if touched:
+                touched = set(resolve_objectchange_field_migration(model, dict.fromkeys(touched)))
             changed = {k for k, v in original.items() if k in touched or v != modified.get(k)}
             if current is None:
                 # Object was deleted in main; all branch modifications are in conflict
