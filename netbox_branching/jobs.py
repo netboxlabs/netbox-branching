@@ -135,6 +135,7 @@ class SyncBranchJob(BranchJobRunner):
                 branch = self.job.object
                 branch.sync(user=self.job.user, commit=commit)
             except AbortTransaction:
+                self.job.data['dry_run'] = True
                 logger.info('Dry run completed; rolling back changes')
 
 
@@ -213,6 +214,7 @@ class MergeBranchJob(BranchJobRunner):
         try:
             branch.merge(user=self.job.user, commit=commit)
         except AbortTransaction:
+            self.job.data['dry_run'] = True
             logger.info('Dry run completed; rolling back changes')
         except (IntegrityError, ValidationError) as e:
             self.job.data['report'].append(build_error_report(e))
@@ -240,6 +242,7 @@ class RevertBranchJob(BranchJobRunner):
             branch = self.job.object
             branch.revert(user=self.job.user, commit=commit)
         except AbortTransaction:
+            self.job.data['dry_run'] = True
             logger.info('Dry run completed; rolling back changes')
 
 
@@ -266,6 +269,7 @@ class MigrateBranchJob(BranchJobRunner):
                 branch = self.job.object
                 branch.migrate(user=self.job.user)
             except AbortTransaction:
+                self.job.data['dry_run'] = True
                 logger.info('Dry run completed; rolling back changes')
 
 

@@ -1,6 +1,7 @@
 import logging
 import uuid
 from collections import namedtuple
+from datetime import timedelta
 from typing import ClassVar
 
 from django.contrib.contenttypes.models import ContentType
@@ -9,21 +10,29 @@ from django.core.management.sql import emit_post_migrate_signal
 from django.db import DatabaseError, connections
 from django.test import RequestFactory, TransactionTestCase
 from django.urls import reverse
+from django.utils import timezone
 
+from core.choices import JobStatusChoices
+from core.models import Job
 from dcim.models import Cable, CablePath, CableTermination, Device, Interface, Site
 from dcim.utils import object_to_path_node
+from netbox.constants import RQ_QUEUE_DEFAULT
 from netbox.context_managers import event_tracking
 from netbox.plugins import get_plugin_config
 from netbox_branching.models import Branch
 from netbox_branching.provisioning import quote_ident
+from netbox_branching.utilities import _get_tracked_branch_aliases
 from utilities.request import copy_safe_request
 
 __all__ = (
+    'BranchConnectionCleanupMixin',
     'CableTestMixin',
     'FastTeardownTransactionTestCase',
     'fake_request',
     'fetchall',
     'fetchone',
+    'make_branch',
+    'make_job',
     'provision_branch',
 )
 
@@ -78,6 +87,51 @@ def fetchone(cursor):
         result = namedtuple('Result', [col[0] for col in cursor.description])
         return result(*ret)
     return None
+
+
+def make_job(
+    branch,
+    name,
+    status=JobStatusChoices.STATUS_RUNNING,
+    started_ago=timedelta(minutes=5),
+    queue_name=RQ_QUEUE_DEFAULT,
+):
+    """
+    Create a Job record attached to `branch`, as a branch operation would. `queue_name` is the queue
+    NetBox records at enqueue time; pass '' to model a job recorded before that field existed.
+    """
+    return Job.objects.create(
+        object_type=ContentType.objects.get_for_model(Branch),
+        object_id=branch.pk,
+        name=name,
+        status=status,
+        started=timezone.now() - started_ago if status != JobStatusChoices.STATUS_PENDING else None,
+        job_id=uuid.uuid4(),
+        queue_name=queue_name,
+    )
+
+
+def make_branch(name, status):
+    branch = Branch(name=name, status=status)
+    branch.save(provision=False)
+    return branch
+
+
+class BranchConnectionCleanupMixin:
+    """
+    For tests using unprovisioned branches (see make_branch()): anything which reaches into a branch's own schema
+    — rendering the branch view, which checks it for pending migrations — opens a connection whose
+    search_path names a schema that does not exist. That connection uses its own alias, so it is
+    covered neither by TestCase's transaction nor by its teardown; left open, it is handed to
+    whichever test runs next and fails it with "relation ... does not exist". Close them here.
+    """
+
+    def tearDown(self):
+        super().tearDown()
+        aliases = _get_tracked_branch_aliases()
+        for alias in list(aliases):
+            connections[alias].close()
+        aliases.clear()
 
 
 class FastTeardownTransactionTestCase(TransactionTestCase):
