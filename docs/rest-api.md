@@ -22,6 +22,7 @@ http://netbox:8000/api/plugins/branching/branches/ \
 {
     "id": 2,
     "url": "http://netbox:8000/api/plugins/branching/branches/2/",
+    "display_url": "http://netbox:8000/plugins/branching/branches/2/",
     "display": "Branch 1",
     "name": "Branch 1",
     "status": "new",

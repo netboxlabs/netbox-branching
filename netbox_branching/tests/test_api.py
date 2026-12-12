@@ -193,6 +193,41 @@ class BranchArchiveAPITestCase(BaseAPITestCase, TestCase):
         self.assertEqual(branch.status, BranchStatusChoices.MERGED)
 
 
+class BranchBulkAPITestCase(BaseAPITestCase, TestCase):
+    """
+    The API creates, changes and deletes one branch at a time: BranchViewSet withholds the bulk operations
+    NetBoxModelViewSet would otherwise provide on the list endpoint.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.branch = Branch(name='Branch 1', status=BranchStatusChoices.READY)
+        self.branch.save(provision=False)
+        self.url = reverse('plugins-api:netbox_branching-api:branch-list')
+
+    def test_bulk_create_rejected(self):
+        data = json.dumps([{'name': 'Branch 2'}, {'name': 'Branch 3'}])
+        for url in (self.url, f'{self.url}?background=true'):
+            with self.subTest(url=url):
+                response = self.client.post(url, data=data, content_type='application/json', **self.header)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(Branch.objects.count(), 1)
+                self.assertFalse(Job.objects.exists())
+
+    def test_bulk_update_and_delete_not_allowed(self):
+        data = json.dumps([{'id': self.branch.pk, 'description': 'Changed'}])
+        for method in ('put', 'patch', 'delete'):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(
+                    self.url, data=data, content_type='application/json', **self.header
+                )
+                self.assertEqual(response.status_code, 405)
+                self.assertNotIn(method.upper(), response['Allow'])
+
+        self.branch.refresh_from_db()
+        self.assertEqual(self.branch.description, '')
+
+
 class BaseBranchAPITestCase(BaseAPITestCase):
     """
     Base mixin for sync/merge/revert endpoint tests. Subclasses set:
@@ -385,6 +420,43 @@ class BranchRevertAPITestCase(BaseBranchAPITestCase, TestCase):
     action = 'revert'
     valid_status = BranchStatusChoices.MERGED
     invalid_status = BranchStatusChoices.READY
+
+
+class DisplayURLAPITestCase(BaseAPITestCase, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.branch = Branch(name='Branch 1')
+        self.branch.save(provision=False)
+        self.diff = ChangeDiff.objects.create(
+            branch=self.branch,
+            object_type=ContentType.objects.get_for_model(Site),
+            object_id=1,
+            action=ObjectChangeActionChoices.ACTION_CREATE,
+        )
+
+    def _get(self, viewname, query='', **kwargs):
+        url = reverse(f'plugins-api:netbox_branching-api:{viewname}', **kwargs)
+        response = self.client.get(f'{url}?{query}' if query else url, **self.header)
+        self.assertEqual(response.status_code, 200)
+        return json.loads(response.content)
+
+    def test_branch_display_url(self):
+        expected = f'http://testserver{self.branch.get_absolute_url()}'
+        detail = self._get('branch-detail', kwargs={'pk': self.branch.pk})
+        self.assertEqual(detail['display_url'], expected)
+        self.assertEqual(self._get('branch-list')['results'][0]['display_url'], expected)
+
+    def test_branch_display_url_requested_fields(self):
+        result = self._get('branch-list', query='fields=id,display_url')['results'][0]
+        self.assertEqual(
+            result, {'id': self.branch.pk, 'display_url': f'http://testserver{self.branch.get_absolute_url()}'}
+        )
+
+    def test_changediff_display_url(self):
+        expected = f'http://testserver{self.diff.get_absolute_url()}'
+        detail = self._get('changediff-detail', kwargs={'pk': self.diff.pk})
+        self.assertEqual(detail['display_url'], expected)
+        self.assertEqual(self._get('changediff-list')['results'][0]['display_url'], expected)
 
 
 class ChangeDiffSerializerTestCase(BaseAPITestCase, FastTeardownTransactionTestCase):
