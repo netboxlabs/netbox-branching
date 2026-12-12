@@ -9,6 +9,7 @@ from functools import cache, cached_property
 from asgiref.local import Local
 from django.apps import apps
 from django.contrib import messages
+from django.core import serializers
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, connections
@@ -44,6 +45,9 @@ RQ_DEAD_STATUSES = ('failed', 'stopped', 'canceled')
 # RQ statuses which indicate that a job is waiting for a worker, and so is not abandoned
 RQ_PENDING_STATUSES = ('queued', 'deferred', 'scheduled')
 
+# Rows fetched per query when reading objects' private fields from a branch
+PRIVATE_FIELDS_CHUNK_SIZE = 1000
+
 # Thread-local storage for tracking branch connection aliases (matches Django's approach)
 # Note: Aliases are tracked once and never removed, matching Django's pattern where
 # DATABASES.keys() is static. Memory overhead is negligible (string references only).
@@ -66,6 +70,7 @@ __all__ = (
     'full_clean_with_file_check',
     'get_active_branch',
     'get_branchable_object_types',
+    'get_private_field_data',
     'get_sql_results',
     'get_tables_to_replicate',
     'is_api_request',
@@ -312,6 +317,24 @@ def strip_schema_local_references(model, data):
             and supports_branching(related_model)
         ):
             data.pop(field.name, None)
+    return data
+
+
+def get_private_field_data(model, using, pks):
+    """
+    Return {pk: {name: value}} holding each row's private (underscore-prefixed) fields, serialized as change data is.
+    These hold derived state, often kept by database triggers which log no change, so logged values can be stale.
+    """
+    fields = [field.name for field in model._meta.concrete_fields if field.name.startswith('_')]
+    if not fields:
+        return {}
+    queryset = model._base_manager.using(using).only('pk', *fields)
+    pks = list(pks)
+    data = {}
+    for i in range(0, len(pks), PRIVATE_FIELDS_CHUNK_SIZE):
+        instances = queryset.filter(pk__in=pks[i : i + PRIVATE_FIELDS_CHUNK_SIZE])
+        for row in json.loads(serializers.serialize('json', instances, fields=fields)):
+            data[row['pk']] = row['fields']
     return data
 
 

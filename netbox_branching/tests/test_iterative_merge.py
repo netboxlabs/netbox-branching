@@ -42,6 +42,7 @@ from dcim.models import (
 )
 from extras.choices import CustomFieldTypeChoices
 from extras.models import ConfigTemplate, CustomField, Tag
+from ipam.models import Prefix
 from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchMergeStrategyChoices, BranchStatusChoices
 from netbox_branching.error_report import build_error_report, get_entry_message, get_merge_recommendations
@@ -2620,6 +2621,19 @@ class BaseMergeTests(CableTestMixin):
     def test_merge_component_of_moved_device_old_location_deleted(self):
         """A component's stale _location must not reference a location deleted in the branch. Refs: #743"""
         self._merge_component_of_moved_device(delete_old_location=True)
+
+    def test_merge_prefix_with_hierarchy_changed_in_main(self):
+        """A new prefix's signal-maintained hierarchy fields reflect main's prefixes, not the branch's."""
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            prefix = Prefix.objects.create(prefix='10.0.0.0/8')
+        with event_tracking(self._make_request()):
+            Prefix.objects.create(prefix='10.1.0.0/16')
+            Prefix.objects.create(prefix='0.0.0.0/4')
+
+        branch.merge(user=self.user, commit=True)
+        prefix = Prefix.objects.get(pk=prefix.pk)
+        self.assertEqual((prefix._children, prefix._depth), (1, 1))
 
 
 class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
