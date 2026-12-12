@@ -1,9 +1,13 @@
+import importlib
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import connections, transaction
+from django.db.migrations.loader import MigrationLoader
 from django.db.models.signals import post_save
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.urls import reverse
@@ -11,6 +15,7 @@ from django.urls import reverse
 from core.choices import ObjectChangeActionChoices
 from dcim.models import DeviceType, Site
 from netbox.context_managers import event_tracking
+from netbox_branching import utilities
 from netbox_branching.models import Branch, ChangeDiff
 from netbox_branching.tests.utils import FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import activate_branch
@@ -230,6 +235,130 @@ class MainSideConflictTestCase(FastTeardownTransactionTestCase):
         self.assertEqual(diff.current['description'], 'main-desc')
         self.assertEqual(diff.conflicts, ['description'])
 
+    def test_conflict_recorded_for_field_changed_and_reverted_in_branch(self):
+        """
+        Merge replays every branch change, so a field the branch changed and changed back
+        still overwrites main's edit to it and must be reported as a conflict.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='Site 7', slug='site-7', description='original', status='active')
+        site_id = site.pk
+
+        branch = provision_branch(user=self.user, name='Branch 7')
+
+        with activate_branch(branch), event_tracking(self.request):
+            for description in ('branch-temp', 'original'):
+                branch_site = Site.objects.get(pk=site_id)
+                branch_site.snapshot()
+                branch_site.description = description
+                branch_site.save()
+
+        diff = self._get_diff(branch, site_id)
+        self.assertEqual(diff.touched_fields, ['description'])
+        self.assertIsNone(diff.conflicts)
+
+        with event_tracking(self.request):
+            main_site = Site.objects.get(pk=site_id)
+            main_site.snapshot()
+            main_site.description = 'main-edit'
+            main_site.status = 'staging'
+            main_site.save()
+
+        self.assertEqual(self._get_diff(branch, site_id).conflicts, ['description'])
+
+    def _revert_in_branch(self, branch, site_id, field, temp):
+        """Change ``field`` in the branch and then change it back."""
+        with activate_branch(branch), event_tracking(self.request):
+            branch_site = Site.objects.get(pk=site_id)
+            value = getattr(branch_site, field)
+            for v in (temp, value):
+                branch_site.snapshot()
+                setattr(branch_site, field, v)
+                branch_site.save()
+
+    def test_conflict_recorded_for_reverted_field_when_main_deletes_object(self):
+        with event_tracking(self.request):
+            site = Site.objects.create(name='Site 8', slug='site-8', description='original', status='active')
+        site_id = site.pk
+
+        branch = provision_branch(user=self.user, name='Branch 8')
+        self._revert_in_branch(branch, site_id, 'description', 'branch-temp')
+        with activate_branch(branch), event_tracking(self.request):
+            branch_site = Site.objects.get(pk=site_id)
+            branch_site.snapshot()
+            branch_site.status = 'planned'
+            branch_site.save()
+
+        with event_tracking(self.request):
+            Site.objects.get(pk=site_id).delete()
+
+        self.assertEqual(sorted(self._get_diff(branch, site_id).conflicts), ['description', 'status'])
+
+    def test_conflict_recorded_for_field_synced_from_main(self):
+        """
+        Merge replays the change sync records for main's edit, so a later main edit to that
+        field conflicts even though the branch never edited it itself.
+        """
+        with event_tracking(self.request):
+            site = Site.objects.create(name='Site 9', slug='site-9', description='original', status='active')
+        site_id = site.pk
+
+        branch = provision_branch(user=self.user, name='Branch 9')
+        with activate_branch(branch), event_tracking(self.request):
+            branch_site = Site.objects.get(pk=site_id)
+            branch_site.snapshot()
+            branch_site.status = 'planned'
+            branch_site.save()
+
+        def edit_main(description):
+            with event_tracking(self.request):
+                main_site = Site.objects.get(pk=site_id)
+                main_site.snapshot()
+                main_site.description = description
+                main_site.save()
+
+        edit_main('main-1')
+        branch.sync(user=self.user, commit=True)
+        self.assertIsNone(self._get_diff(branch, site_id).conflicts)
+
+        edit_main('main-2')
+        self.assertEqual(self._get_diff(branch, site_id).conflicts, ['description'])
+
+        branch.sync(user=self.user, commit=True)
+        self.assertIsNone(self._get_diff(branch, site_id).conflicts)
+
+    def test_migration_backfills_touched_fields(self):
+        """Diffs recorded before touched_fields existed are backfilled from the branch's change log."""
+        migration = importlib.import_module('netbox_branching.migrations.0010_changediff_touched_fields')
+
+        with event_tracking(self.request):
+            site = Site.objects.create(name='Site 10', slug='site-10', description='original', status='active')
+        site_id = site.pk
+
+        branch = provision_branch(user=self.user, name='Branch 10')
+        self._revert_in_branch(branch, site_id, 'description', 'branch-temp')
+
+        # Simulate a diff recorded before the upgrade, which main has since edited
+        ChangeDiff.objects.filter(branch=branch).update(touched_fields=None)
+        with event_tracking(self.request):
+            main_site = Site.objects.get(pk=site_id)
+            main_site.snapshot()
+            main_site.description = 'main-edit'
+            main_site.save()
+        self.assertIsNone(self._get_diff(branch, site_id).conflicts)
+
+        # Historical models, so save() can't recompute conflicts on the migration's behalf
+        apps = (
+            MigrationLoader(connections['default'])
+            .project_state(('netbox_branching', '0010_changediff_touched_fields'))
+            .apps
+        )
+        migration.backfill_touched_fields(apps, SimpleNamespace(connection=connections['default']))
+
+        diff = self._get_diff(branch, site_id)
+        self.assertEqual(diff.touched_fields, ['description'])
+        self.assertEqual(diff.conflicts, ['description'])
+
     def test_no_conflict_for_main_change_to_unrelated_field(self):
         with event_tracking(self.request):
             site = Site.objects.create(name='Site 2', slug='site-2', description='original', status='active')
@@ -415,6 +544,22 @@ class DivergentKeySetTestCase(TestCase):
         )
         diff._update_conflicts()
         self.assertEqual(diff.conflicts, ['retired'])
+
+    def test_touched_fields_pass_through_field_migrator(self):
+        """A field renamed after the branch changed it back still conflicts under its new name."""
+
+        def rename(model, data):
+            return {('description' if k == 'old_description' else k): v for k, v in data.items()}
+
+        diff = self._diff(
+            original={'name': 'foo', 'description': 'x'},
+            modified={'name': 'foo', 'description': 'x'},
+            current={'name': 'foo', 'description': 'y'},
+            touched_fields=['old_description'],
+        )
+        with patch.object(utilities, '_objectchange_field_migrators', [rename]):
+            diff._update_conflicts()
+        self.assertEqual(diff.conflicts, ['description'])
 
     def test_counter_cache_fields_ignored(self):
         """Counters diverge whenever both sides add children, but merge doesn't write them."""

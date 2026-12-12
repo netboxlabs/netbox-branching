@@ -279,6 +279,8 @@ class ChangeDiff(models.Model):
     modified = models.JSONField(blank=True, null=True)
     current = models.JSONField(blank=True, null=True)
     conflicts = ArrayField(base_field=models.CharField(max_length=100), editable=False, blank=True, null=True)
+    # Fields changed by any of the branch's changes to the object, even ones later changed back
+    touched_fields = ArrayField(base_field=models.CharField(max_length=100), editable=False, blank=True, null=True)
 
     objects = RestrictedQuerySet.as_manager()
 
@@ -357,7 +359,7 @@ class ChangeDiff(models.Model):
         """
         Record any conflicting changes between the modified and current object data.
 
-        ``original``, ``modified``, and ``current`` are each passed through any
+        ``original``, ``modified``, ``current`` and ``touched_fields`` are each passed through any
         registered ObjectChange field migrators before comparison so that a
         rename in one snapshot doesn't appear as a divergent key set.  Models
         without a registered migrator are compared as-is. Counter cache fields
@@ -378,14 +380,20 @@ class ChangeDiff(models.Model):
             original, modified, current = (strip_counter_cache_fields(model, d) for d in (original, modified, current))
         conflicts = None
         if self.action == ObjectChangeActionChoices.ACTION_UPDATE:
+            # Merge replays every branch change, so a field changed and changed back still writes to main
+            # Touched names were recorded when each change was made, so migrate them like the snapshots
+            touched = set(self.touched_fields or ())
+            if touched:
+                touched = set(resolve_objectchange_field_migration(model, dict.fromkeys(touched)))
+            changed = {k for k, v in original.items() if k in touched or v != modified.get(k)}
             if current is None:
                 # Object was deleted in main; all branch modifications are in conflict
-                conflicts = [k for k, v in original.items() if v != modified.get(k)]
+                conflicts = [k for k in original if k in changed]
             else:
                 conflicts = [
                     k
                     for k, v in original.items()
-                    if v != modified.get(k) and v != current.get(k) and modified.get(k) != current.get(k)
+                    if k in changed and v != current.get(k) and modified.get(k) != current.get(k)
                 ]
         elif self.action == ObjectChangeActionChoices.ACTION_DELETE:
             if current is None:

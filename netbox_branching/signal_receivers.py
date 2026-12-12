@@ -105,6 +105,17 @@ def validate_branching_operations(sender, instance, **kwargs):
             )
 
 
+def _touched_fields(objectchange, touched=None):
+    """
+    Return ``touched`` extended with the fields an UPDATE ObjectChange alters, or None if there are none.
+    """
+    touched = set(touched or ())
+    if objectchange.action == ObjectChangeActionChoices.ACTION_UPDATE:
+        pre, post = objectchange.prechange_data_clean or {}, objectchange.postchange_data_clean or {}
+        touched.update(k for k in pre.keys() | post.keys() if pre.get(k) != post.get(k))
+    return sorted(touched) or None
+
+
 @receiver(post_save, sender=ObjectChange)
 def record_change_diff(instance, **kwargs):
     """
@@ -154,6 +165,7 @@ def record_change_diff(instance, **kwargs):
             if diff.action != ObjectChangeActionChoices.ACTION_CREATE:
                 diff.action = instance.action
             diff.modified = instance.postchange_data_clean or None
+            diff.touched_fields = _touched_fields(instance, diff.touched_fields)
             diff.save()
 
         # Creating a new ChangeDiff
@@ -198,6 +210,7 @@ def record_change_diff(instance, **kwargs):
                 original=instance.prechange_data_clean or None,
                 modified=instance.postchange_data_clean or None,
                 current=current_data or None,
+                touched_fields=_touched_fields(instance),
             )
             diff.save()
 

@@ -50,6 +50,8 @@ A snapshot of the object's data as it currently exists in main. This is `null` i
 
 A list of attributes whose values have diverged between the branch and main. For example, if a site's status has been set to different values in both main and in the branch, the `status` attribute will be flagged as a conflict, because adopting either value would overwrite the other.
 
+A field the branch changed and then changed back is also flagged if main has changed it, because merging replays every change made in the branch.
+
 When this field is non-empty, the conflicts must be explicitly acknowledged by the user before the branch can be synced or merged.
 
 ### Last Updated
