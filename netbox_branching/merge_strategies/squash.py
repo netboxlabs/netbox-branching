@@ -21,7 +21,7 @@ from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
 
-# Rows fetched per query when refreshing squashed creates from the branch
+# Rows fetched per query when refreshing squashed changes from the branch
 REFRESH_CHUNK_SIZE = 1000
 
 
@@ -55,6 +55,7 @@ class CollapsedChange:
         self.touched_at = {}  # Field -> (time, pk) of the last UPDATE which altered it
         self.created_at = None  # (time, pk) of the CREATE, if any
         self.undated = False  # True if an UPDATE lacked a pre-change snapshot, so its fields can't be dated
+        self.unlogged_fields = set()  # Fields refreshed from the branch row because an unlogged write changed them
 
         # Dependencies for ordering
         self.depends_on = set()  # Set of keys this change depends on
@@ -219,27 +220,55 @@ class SquashMergeStrategy(MergeStrategy):
                     collapsed.final_action = ActionType.SKIP
 
     @staticmethod
-    def _refresh_creates(branch, collapsed_changes):
-        """
-        Take each collapsed CREATE's fields from its current row in the branch. Database triggers and queryset updates
-        (e.g. a rack's location cascading to its devices) change rows without logging a change, so the last logged
-        values can be stale. UPDATEs replay only the fields they touched, so need no refresh. Values derived from
-        objects main changed after the last sync stay stale until the branch is synced.
-        """
-        creates_by_model = defaultdict(dict)
-        for collapsed in collapsed_changes.values():
-            if collapsed.final_action == ActionType.CREATE:
-                creates_by_model[collapsed.model_class][collapsed.key[1]] = collapsed
+    def _fetch_rows(model, using, pks, fields):
+        """Yield (pk, {field: serialized value}) for each of the given rows of ``model`` in ``using``."""
+        queryset = model._base_manager.using(using).only('pk', *fields)
+        pks = list(pks)
+        for i in range(0, len(pks), REFRESH_CHUNK_SIZE):
+            instances = queryset.filter(pk__in=pks[i : i + REFRESH_CHUNK_SIZE])
+            for row in json.loads(serializers.serialize('json', instances, fields=fields)):
+                yield row['pk'], row['fields']
 
-        for model, creates in creates_by_model.items():
+    @staticmethod
+    def _refresh_from_branch(branch, collapsed_changes, revert=False):
+        """
+        Take collapsed changes' fields from their current rows in the branch. Database triggers and queryset updates
+        (e.g. a rack's location cascading to its devices) change rows without logging a change, so the last logged
+        values can be stale. An UPDATE leaves private fields to the destination, and takes an untouched field only
+        where main still holds the logged value (on merge) or the branch's value (on revert, so it is undone). Revert
+        refreshes only UPDATEs. Values derived from objects main changed after the last sync stay stale until the
+        branch is synced.
+        """
+        actions = (ActionType.UPDATE,) if revert else (ActionType.CREATE, ActionType.UPDATE)
+        by_model = defaultdict(dict)
+        for collapsed in collapsed_changes.values():
+            if collapsed.final_action in actions:
+                by_model[collapsed.model_class][collapsed.key[1]] = collapsed
+
+        for model, changes in by_model.items():
             fields = [field.name for field in model._meta.concrete_fields if not field.primary_key]
-            queryset = model._base_manager.using(branch.connection_name).only('pk', *fields)
-            pks = list(creates)
-            for i in range(0, len(pks), REFRESH_CHUNK_SIZE):
-                instances = queryset.filter(pk__in=pks[i : i + REFRESH_CHUNK_SIZE])
-                for row in json.loads(serializers.serialize('json', instances, fields=fields)):
-                    data = creates[row['pk']].postchange_data
-                    data.update({name: value for name, value in row['fields'].items() if name in data})
+            branch_rows = dict(SquashMergeStrategy._fetch_rows(model, branch.connection_name, changes, fields))
+            update_pks = [pk for pk, c in changes.items() if c.final_action == ActionType.UPDATE and pk in branch_rows]
+            main_rows = dict(SquashMergeStrategy._fetch_rows(model, DEFAULT_DB_ALIAS, update_pks, fields))
+
+            for pk, row in branch_rows.items():
+                collapsed = changes[pk]
+                data = collapsed.postchange_data
+                is_update = collapsed.final_action == ActionType.UPDATE
+                for name, value in row.items():
+                    if name not in data or data[name] == value:
+                        continue
+                    if is_update:
+                        if name.startswith('_'):
+                            continue
+                        if name not in collapsed.touched_fields:
+                            # Otherwise main changed the field itself, so the branch's value must not replace it
+                            expected = value if revert else data[name]
+                            if main_rows.get(pk, {}).get(name) != expected:
+                                continue
+                        collapsed.touched_fields.add(name)
+                    data[name] = value
+                    collapsed.unlogged_fields.add(name)
 
     def merge(self, branch, changes, request, logger, user):
         """
@@ -250,7 +279,7 @@ class SquashMergeStrategy(MergeStrategy):
         logger.info('Collapsing ObjectChanges by object (incremental)...')
         collapsed_changes, _ = SquashMergeStrategy._collapse_changes(changes, logger)
         SquashMergeStrategy._skip_updates_missing_in_main(collapsed_changes, logger)
-        SquashMergeStrategy._refresh_creates(branch, collapsed_changes)
+        SquashMergeStrategy._refresh_from_branch(branch, collapsed_changes)
 
         # Order collapsed changes based on dependencies
         ordered_changes = SquashMergeStrategy._order_collapsed_changes(collapsed_changes, logger, operation='merge')
@@ -313,6 +342,7 @@ class SquashMergeStrategy(MergeStrategy):
         collapsed_changes, change_count = SquashMergeStrategy._collapse_changes(changes, logger)
         logger.info(f'  {change_count} changes collapsed into {len(collapsed_changes)} objects')
         SquashMergeStrategy._skip_updates_missing_in_main(collapsed_changes, logger)
+        SquashMergeStrategy._refresh_from_branch(branch, collapsed_changes, revert=True)
 
         # Order collapsed changes for revert (reverse of merge order)
         merge_order = SquashMergeStrategy._order_collapsed_changes(collapsed_changes, logger, operation='revert')
@@ -548,6 +578,9 @@ class SquashMergeStrategy(MergeStrategy):
             names = (field.fk_field, field.ct_field, field.ct_field + '_id')
         else:
             names = (field_name,)
+        # An unlogged write may have set it after any logged change
+        if collapsed.unlogged_fields.intersection(names):
+            return None
         touched = [collapsed.touched_at[name] for name in names if name in collapsed.touched_at]
         if touched:
             return max(touched)

@@ -2663,6 +2663,35 @@ class BaseMergeTests(CableTestMixin):
         """A device's stale location must not reference a location deleted in the branch."""
         self._merge_device_in_moved_rack(delete_old_location=True)
 
+    def test_merge_existing_device_into_moved_rack(self):
+        """An existing device moved into a branch-created rack follows the rack's later move to another location."""
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        location_a = Location.objects.create(site=site, name='Location A', slug='location-a')
+        location_b = Location.objects.create(site=site, name='Location B', slug='location-b')
+        device = Device.objects.create(
+            name='Device 1', site=site, location=location_a, device_type=self.device_type, role=self.device_role
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                rack = Rack.objects.create(site=site, location=location_a, name='Rack 1')
+            self._edit(Device.objects.get(pk=device.pk), rack=rack)
+            # Moving the rack cascades its location to the device without logging a change for it
+            self._edit(rack, location=location_b)
+
+        branch.merge(user=self.user, commit=True)
+
+        device.refresh_from_db()
+        self.assertEqual(device.rack_id, rack.pk)
+        self.assertEqual(device.location_id, location_b.pk)
+
+        branch.revert(user=self.user, commit=True)
+        device.refresh_from_db()
+        self.assertIsNone(device.rack_id)
+        self.assertEqual(device.location_id, location_a.pk)
+        self.assertFalse(Rack.objects.filter(pk=rack.pk).exists())
+
 
 class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge using iterative merge strategy."""
