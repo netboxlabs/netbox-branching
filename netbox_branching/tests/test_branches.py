@@ -1,23 +1,28 @@
 import re
+import uuid
 from datetime import timedelta
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.models.signals import pre_delete
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.text import slugify
 
-from dcim.models import Manufacturer
+from dcim.models import Manufacturer, Site
 from extras.models import ConfigContext
 from extras.validators import CustomValidator
+from netbox.context_managers import event_tracking
 from netbox.plugins import get_plugin_config
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import SKIP_INDEXES
 from netbox_branching.forms import BranchForm
-from netbox_branching.models import Branch
+from netbox_branching.models import AppliedChange, Branch
 from netbox_branching.provisioning import quote_ident
-from netbox_branching.signals import post_deprovision
-from netbox_branching.tests.utils import FastTeardownTransactionTestCase, fetchall, fetchone
+from netbox_branching.signals import post_deprovision, post_merge, post_revert
+from netbox_branching.tests.utils import FastTeardownTransactionTestCase, fetchall, fetchone, provision_branch
 from netbox_branching.utilities import BranchActionIndicator, activate_branch, get_tables_to_replicate
 from utilities.exceptions import AbortRequest
 
@@ -367,6 +372,38 @@ class BranchTestCase(FastTeardownTransactionTestCase):
             post_deprovision.disconnect(boom, sender=Branch)
 
         self._assert_branch_and_schema_intact(branch_pk, schema_name)
+
+    def _create_site(self, user, name, branch=None):
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = user
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.create(name=name, slug=slugify(name))
+
+    def test_failing_post_merge_and_post_revert_receivers_disconnect_recorder(self):
+        """
+        A raising post_merge/post_revert receiver must not leave the branch recording later changes in main.
+        """
+        user = get_user_model().objects.create_user(username='testuser')
+        branch = provision_branch(user=user)
+        self._create_site(user, 'Branch Site', branch=branch)
+
+        def boom(sender, **kwargs):
+            raise RuntimeError('receiver failed')
+
+        for signal, action in ((post_merge, branch.merge), (post_revert, branch.revert)):
+            with self.subTest(signal=action.__name__):
+                applied = AppliedChange.objects.filter(branch=branch).count()
+                signal.connect(boom, sender=Branch, weak=False)
+                try:
+                    with self.assertRaisesMessage(RuntimeError, 'receiver failed'):
+                        action(user=user)
+                finally:
+                    signal.disconnect(boom, sender=Branch)
+                self.assertEqual(AppliedChange.objects.filter(branch=branch).count(), applied + 1)
+
+                self._create_site(user, f'Main Site {action.__name__}')
+                self.assertEqual(AppliedChange.objects.filter(branch=branch).count(), applied + 1)
 
     # -------------------------------------------------------------------------
     # Lifecycle action guards
