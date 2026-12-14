@@ -2,13 +2,11 @@
 Squash merge strategy implementation with functions for collapsing and ordering ObjectChanges.
 """
 
-import json
 from collections import defaultdict
 from enum import StrEnum
 
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
-from django.core import serializers
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 
@@ -16,13 +14,10 @@ from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
 from ..signals import squash_dependency_graph_built
-from ..utilities import UniqueValueReleaser
+from ..utilities import UniqueValueReleaser, get_private_field_data
 from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
-
-# Rows fetched per query when refreshing squashed creates' private fields
-PRIVATE_FIELDS_CHUNK_SIZE = 1000
 
 
 class ActionType(StrEnum):
@@ -232,16 +227,9 @@ class SquashMergeStrategy(MergeStrategy):
                 creates_by_model[collapsed.model_class][collapsed.key[1]] = collapsed
 
         for model, creates in creates_by_model.items():
-            fields = [field.name for field in model._meta.concrete_fields if field.name.startswith('_')]
-            if not fields:
-                continue
-            queryset = model._base_manager.using(branch.connection_name).only('pk', *fields)
-            pks = list(creates)
-            for i in range(0, len(pks), PRIVATE_FIELDS_CHUNK_SIZE):
-                instances = queryset.filter(pk__in=pks[i : i + PRIVATE_FIELDS_CHUNK_SIZE])
-                for row in json.loads(serializers.serialize('json', instances, fields=fields)):
-                    data = creates[row['pk']].postchange_data
-                    data.update({name: value for name, value in row['fields'].items() if name in data})
+            for pk, values in get_private_field_data(model, branch.connection_name, creates).items():
+                data = creates[pk].postchange_data
+                data.update({name: value for name, value in values.items() if name in data})
 
     def merge(self, branch, changes, request, logger, user):
         """

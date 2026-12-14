@@ -2,6 +2,8 @@
 Iterative merge strategy implementation.
 """
 
+from collections import defaultdict
+
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS
 
@@ -9,7 +11,7 @@ from core.choices import ObjectChangeActionChoices
 from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
-from ..utilities import UniqueValueReleaser
+from ..utilities import UniqueValueReleaser, get_private_field_data
 from .strategy import MergeStrategy
 
 __all__ = ('IterativeMergeStrategy',)
@@ -29,6 +31,7 @@ class IterativeMergeStrategy(MergeStrategy):
 
         # Unique values handed between objects within one request are freed first, as the source did
         changes = list(changes)
+        self._refresh_private_fields(branch, changes)
         releaser = UniqueValueReleaser(changes, per_request=True)
         for index, change in enumerate(changes):
             model_class = change.changed_object_type.model_class()
@@ -49,6 +52,38 @@ class IterativeMergeStrategy(MergeStrategy):
         self._update_dependent_objects(applied_pks_by_model, logger)
 
         self._clean(models)
+
+    @staticmethod
+    def _refresh_private_fields(branch, changes):
+        """
+        Take each CREATE's logged private fields from its current row in the branch, before the destination's own
+        signals recompute them. FKs to objects main lacks keep their logged value; replaying that object refreshes them.
+        """
+        creates = defaultdict(dict)
+        for change in changes:
+            if change.action == ObjectChangeActionChoices.ACTION_CREATE:
+                creates[change.changed_object_type.model_class()][change.changed_object_id] = change
+
+        for model, changes_by_pk in creates.items():
+            rows = get_private_field_data(model, branch.connection_name, changes_by_pk)
+            for field in model._meta.concrete_fields:
+                if not (field.many_to_one and field.name.startswith('_')):
+                    continue
+                targets = {row[field.name] for row in rows.values() if row.get(field.name) is not None}
+                if not targets:
+                    continue
+                existing = set(
+                    field.related_model._base_manager.using(DEFAULT_DB_ALIAS)
+                    .filter(pk__in=targets)
+                    .values_list('pk', flat=True)
+                )
+                for row in rows.values():
+                    if row.get(field.name) is not None and row[field.name] not in existing:
+                        del row[field.name]
+            for pk, values in rows.items():
+                change = changes_by_pk[pk]
+                data = change.postchange_data
+                change.postchange_data = {**data, **{name: value for name, value in values.items() if name in data}}
 
     def revert(self, branch, changes, request, logger, user):
         """
