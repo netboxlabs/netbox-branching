@@ -12,20 +12,21 @@ public contract for third-party integrations. This module verifies that:
     while pre_X fires unconditionally
   * post_migrate fires even when there are no migrations to apply
 """
+
 import uuid
 from contextlib import contextmanager
 
-from dcim.models import Site
 from django.contrib.auth import get_user_model
 from django.db import connections
-from django.test import RequestFactory, TransactionTestCase
+from django.test import RequestFactory
 from django.urls import reverse
-from netbox.context_managers import event_tracking
 
+from dcim.models import Site
+from netbox.context_managers import event_tracking
 from netbox_branching import signals as branch_signals
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.models import Branch
-from netbox_branching.tests.utils import provision_branch
+from netbox_branching.tests.utils import FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import activate_branch
 
 User = get_user_model()
@@ -52,7 +53,7 @@ def capture_signal(signal):
         signal.disconnect(dispatch_uid='signal_capture_test')
 
 
-class BranchSignalTestCase(TransactionTestCase):
+class BranchSignalTestCase(FastTeardownTransactionTestCase):
     serialized_rollback = True
 
     def setUp(self):
@@ -88,10 +89,12 @@ class BranchSignalTestCase(TransactionTestCase):
             row = Branch.objects.filter(pk=branch.pk).values(*fields).first()
             # last_sync is compared as a boolean: the instance and the row hold the same
             # timestamp, and what matters here is that neither is still empty.
-            snapshots.append({
-                'instance': (branch.provisioned, branch.status, branch.last_sync is not None),
-                'database': (row['provisioned'], row['status'], row['last_sync'] is not None),
-            })
+            snapshots.append(
+                {
+                    'instance': (branch.provisioned, branch.status, branch.last_sync is not None),
+                    'database': (row['provisioned'], row['status'], row['last_sync'] is not None),
+                }
+            )
 
         branch_signals.post_provision.connect(snapshot, weak=False, dispatch_uid='provision_state_test')
         try:

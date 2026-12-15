@@ -1,20 +1,22 @@
 import json
 import uuid
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
+from django.db import connections
+from django.test import Client, RequestFactory, TestCase
+from django.urls import reverse
 
 from core.choices import ObjectChangeActionChoices
 from core.models import Job
 from dcim.models import Cable, CableTermination, Device, DeviceRole, DeviceType, Interface, Manufacturer, Site
-from django.contrib.auth import get_user_model
-from django.contrib.contenttypes.models import ContentType
-from django.db import connections
-from django.test import Client, RequestFactory, TestCase, TransactionTestCase
-from django.urls import reverse
 from netbox.context_managers import event_tracking
-from users.models import Token
-
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import COOKIE_NAME
 from netbox_branching.models import Branch, ChangeDiff
+from netbox_branching.tests.utils import FastTeardownTransactionTestCase
+from users.models import Token
 
 
 class BaseAPITestCase:
@@ -36,6 +38,7 @@ class BaseAPITestCase:
         try:
             # NetBox >= 4.5
             from users.choices import TokenVersionChoices
+
             token = Token(version=TokenVersionChoices.V1, user=user)
             token.save()
         except ImportError:
@@ -47,8 +50,7 @@ class BaseAPITestCase:
             return token.token
 
 
-class APITestCase(BaseAPITestCase, TransactionTestCase):
-
+class APITestCase(BaseAPITestCase, FastTeardownTransactionTestCase):
     def setUp(self):
         super().setUp()
 
@@ -71,7 +73,7 @@ class APITestCase(BaseAPITestCase, TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         data = json.loads(response.content)
         if 'results' not in data:
-            raise ValueError("Response content does not contain API results")
+            raise ValueError('Response content does not contain API results')
         return data['results']
 
     def test_without_branch(self):
@@ -85,7 +87,7 @@ class APITestCase(BaseAPITestCase, TransactionTestCase):
     def test_with_branch_header(self):
         url = reverse('dcim-api:site-list')
         branch = Branch.objects.first()
-        self.assertIsNotNone(branch, "Branch was not created")
+        self.assertIsNotNone(branch, 'Branch was not created')
 
         # Regular API query
         response = self.client.get(url, **self.header)
@@ -106,7 +108,7 @@ class APITestCase(BaseAPITestCase, TransactionTestCase):
     def test_branch_serializer_exposes_backend_id(self):
         url = reverse('plugins-api:netbox_branching-api:branch-list')
         branch = Branch.objects.first()
-        self.assertIsNotNone(branch, "Branch was not created")
+        self.assertIsNotNone(branch, 'Branch was not created')
 
         response = self.client.get(url, **self.header)
         result = self.get_results(response)[0]
@@ -117,7 +119,7 @@ class APITestCase(BaseAPITestCase, TransactionTestCase):
     def test_with_branch_cookie(self):
         url = reverse('dcim-api:site-list')
         branch = Branch.objects.first()
-        self.assertIsNotNone(branch, "Branch was not created")
+        self.assertIsNotNone(branch, 'Branch was not created')
 
         # Regular API query
         response = self.client.get(url, **self.header)
@@ -126,9 +128,11 @@ class APITestCase(BaseAPITestCase, TransactionTestCase):
         self.assertEqual(results[0]['name'], 'Site 1')
 
         # Branch-aware API query
-        self.client.cookies.load({
-            COOKIE_NAME: branch.backend_id,
-        })
+        self.client.cookies.load(
+            {
+                COOKIE_NAME: branch.backend_id,
+            }
+        )
         response = self.client.get(url, **self.header)
         results = self.get_results(response)
         self.assertEqual(len(results), 1)
@@ -166,7 +170,8 @@ class BranchProvisionedAPITestCase(BaseAPITestCase, TestCase):
 
         self.assertEqual(response.status_code, 200)
         data = json.loads(response.content)
-        self.assertEqual(data['backend_details'], {'schema': branch.backend.get_schema_name('apitest1')})
+        branch.refresh_from_db()
+        self.assertEqual(data['backend_details'], branch.backend.get_api_fields(branch))
         self.assertNotIn('secret', response.content.decode())
 
     def test_provisioned_is_read_only(self):
@@ -246,10 +251,7 @@ class BranchArchiveAPITestCase(BaseAPITestCase, TestCase):
 
         url = reverse('plugins-api:netbox_branching-api:branch-detail', kwargs={'pk': branch.pk})
         response = self.client.patch(
-            url,
-            data=json.dumps({'status': 'archived'}),
-            content_type='application/json',
-            **self.header
+            url, data=json.dumps({'status': 'archived'}), content_type='application/json', **self.header
         )
 
         self.assertEqual(response.status_code, 200)
@@ -265,6 +267,7 @@ class BaseBranchAPITestCase(BaseAPITestCase):
       valid_status  - branch status that allows the action
       invalid_status - branch status that should return 400
     """
+
     action = None
     valid_status = None
     invalid_status = None
@@ -279,10 +282,10 @@ class BaseBranchAPITestCase(BaseAPITestCase):
         if status != BranchStatusChoices.NEW:
             # Nothing is provisioned here, but a branch past that point has to look as
             # though it is: the endpoints refuse to act on a branch with no dataset. The
-            # backend ID is what a CHECK constraint requires of anything claiming one.
-            branch.set_backend_id(branch.backend.generate_branch_id())
-            Branch.objects.filter(pk=branch.pk).update(provisioned=True)
-            branch.provisioned = True
+            # backend ID is what a CHECK constraint requires of anything claiming one; the
+            # endpoints never connect to the branch, so any backend accepts a placeholder.
+            Branch.objects.filter(pk=branch.pk).update(backend_id=f'test-{branch.pk}', provisioned=True)
+            branch.refresh_from_db()
         return branch
 
     def test_endpoint_success(self):
@@ -299,10 +302,7 @@ class BaseBranchAPITestCase(BaseAPITestCase):
         """Omitting 'commit' from a JSON body must not raise KeyError (issue #468)."""
         branch = self.make_branch()
         response = self.client.post(
-            self.get_url(branch.pk),
-            data=json.dumps({}),
-            content_type='application/json',
-            **self.header
+            self.get_url(branch.pk), data=json.dumps({}), content_type='application/json', **self.header
         )
 
         self.assertEqual(response.status_code, 200)
@@ -310,10 +310,7 @@ class BaseBranchAPITestCase(BaseAPITestCase):
     def test_endpoint_with_commit(self):
         branch = self.make_branch()
         response = self.client.post(
-            self.get_url(branch.pk),
-            data=json.dumps({'commit': True}),
-            content_type='application/json',
-            **self.header
+            self.get_url(branch.pk), data=json.dumps({'commit': True}), content_type='application/json', **self.header
         )
 
         self.assertEqual(response.status_code, 200)
@@ -410,7 +407,7 @@ class BranchConflictAPITestMixin:
             self.get_url(branch.pk),
             data=json.dumps({'commit': False, 'acknowledge_conflicts': True}),
             content_type='application/json',
-            **self.header
+            **self.header,
         )
 
         self.assertEqual(response.status_code, 200)
@@ -424,11 +421,24 @@ class BranchConflictAPITestMixin:
             self.get_url(branch.pk),
             data=json.dumps({'commit': False, 'acknowledge_conflicts': False}),
             content_type='application/json',
-            **self.header
+            **self.header,
         )
 
         self.assertEqual(response.status_code, 409)
         data = json.loads(response.content)
+        self.assertEqual(len(data['conflicts']), 2)
+
+    def test_conflict_response_is_limited(self):
+        branch = self.make_branch()
+        for i in range(3):
+            self.make_conflict(branch, slug_suffix=f'-{i}')
+
+        with patch('netbox_branching.api.views.CONFLICTS_PREVIEW_LIMIT', 2):
+            response = self.client.post(self.get_url(branch.pk), **self.header)
+
+        self.assertEqual(response.status_code, 409)
+        data = json.loads(response.content)
+        self.assertEqual(data['conflict_count'], 3)
         self.assertEqual(len(data['conflicts']), 2)
 
 
@@ -452,11 +462,12 @@ class BranchRevertAPITestCase(BaseBranchAPITestCase, TestCase):
     invalid_status = BranchStatusChoices.READY
 
 
-class ChangeDiffSerializerTestCase(BaseAPITestCase, TransactionTestCase):
+class ChangeDiffSerializerTestCase(BaseAPITestCase, FastTeardownTransactionTestCase):
     """
     Verify that the ChangeDiff API endpoint serializes CREATE and DELETE records
     without raising AttributeError when original or modified is None.
     """
+
     serialized_rollback = True
 
     def setUp(self):
@@ -494,6 +505,8 @@ class ChangeDiffSerializerTestCase(BaseAPITestCase, TransactionTestCase):
         result = json.loads(response.content)['results'][0]
         self.assertIn('diff', result)
         self.assertEqual(result['diff'], {'original': {}, 'modified': {}, 'current': {}})
+        # The object isn't in main until the branch is merged
+        self.assertIsNone(result['object'])
 
     def test_changediff_list_update_action(self):
         """
@@ -616,10 +629,7 @@ class ChangeDiffSerializerTestCase(BaseAPITestCase, TransactionTestCase):
             # than a nested dict) proves the fallback fired.
             ct_type = ContentType.objects.get_for_model(CableTermination)
             results = json.loads(response.content)['results']
-            termination_diffs = [
-                r for r in results
-                if r['object_type'] == f'{ct_type.app_label}.{ct_type.model}'
-            ]
+            termination_diffs = [r for r in results if r['object_type'] == f'{ct_type.app_label}.{ct_type.model}']
             self.assertEqual(len(termination_diffs), 2)
             for diff in termination_diffs:
                 self.assertEqual(diff['action']['value'], ObjectChangeActionChoices.ACTION_DELETE)

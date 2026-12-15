@@ -1,25 +1,30 @@
 import datetime
+import json
 import logging
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import cache
 
 from asgiref.local import Local
-from core.choices import JobStatusChoices
+from django.apps import apps
 from django.contrib import messages
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
-from django.db import connections
-from django.db.models import ForeignKey, ManyToManyField
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import connection, connections
+from django.db.models import ForeignKey, ManyToManyField, UniqueConstraint
 from django.db.utils import ConnectionDoesNotExist
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext as _
+
+from core.choices import JobStatusChoices, ObjectChangeActionChoices
 from netbox.plugins import get_plugin_config
 from netbox.utils import register_request_processor
 
 from .constants import (
     _FILE_NOT_FOUND_EXCEPTIONS,
-    BRANCH_HEADER,
+    BRANCH_HEADER_META,
     COOKIE_NAME,
     EXEMPT_MODELS,
     EXEMPT_PATHS,
@@ -54,6 +59,7 @@ __all__ = (
     'ChangeSummary',
     'DynamicSchemaDict',
     'ListHandler',
+    'UniqueValueReleaser',
     'activate_branch',
     'clear_mptt_fields',
     'close_old_branch_connections',
@@ -70,6 +76,7 @@ __all__ = (
     'register_branching_resolver',
     'register_objectchange_field_migrator',
     'resolve_changes_summary',
+    'strip_schema_local_references',
     'supports_branching',
     'track_branch_connection',
     'untrack_branch_connection',
@@ -112,12 +119,14 @@ class DynamicSchemaDict(dict):
     configuration and stays installed when the plugin is removed from ``PLUGINS``, in which
     case there is no backend to resolve and every lookup falls through to ``dict``.
     """
+
     @staticmethod
     def _branching_backend():
         """
         Return the configured branching backend, or None if there is none to resolve.
         """
         from netbox_branching.backends import get_branching_backend
+
         return get_branching_backend(required=False)
 
     def _backend_config(self, alias):
@@ -245,9 +254,7 @@ def resolve_objectchange_field_migration(model, data):
         try:
             result = migrator(model, data)
         except Exception:
-            logger.exception(
-                'objectchange field migrator %r raised; treating as None', migrator
-            )
+            logger.exception('objectchange field migrator %r raised; treating as None', migrator)
             continue
         if result is not None:
             return result
@@ -282,6 +289,7 @@ def supports_branching(model):
     Returns True if branching is supported for the given model; otherwise False.
     """
     from django.apps import apps as live_apps
+
     from netbox.models.features import ChangeLoggingMixin
 
     label = f'{model._meta.app_label}.{model._meta.model_name}'
@@ -328,20 +336,61 @@ def supports_branching(model):
     return label not in exempt_models and wildcard_label not in exempt_models
 
 
+def strip_schema_local_references(model, data):
+    """
+    Return a copy of serialized object data without FKs to branched but non-change-logged models (e.g. CablePath),
+    whose row IDs are local to the schema that recorded them. (#684)
+    """
+    from netbox.models.features import ChangeLoggingMixin
+
+    data = dict(data)
+    for field in model._meta.concrete_fields:
+        related_model = field.related_model if field.many_to_one else None
+        if (
+            related_model is not None
+            and not issubclass(related_model, ChangeLoggingMixin)
+            and supports_branching(related_model)
+        ):
+            data.pop(field.name, None)
+    return data
+
+
+def strip_counter_cache_fields(model, data):
+    """
+    Return a copy of serialized object data without counter cache fields, which the destination's counter signals
+    maintain as the related objects are replayed.
+    """
+    from utilities.fields import CounterCacheField
+
+    if data is None:
+        return None
+    if model is None:
+        return dict(data)
+    counters = {field.name for field in model._meta.concrete_fields if isinstance(field, CounterCacheField)}
+    return {k: v for k, v in data.items() if k not in counters}
+
+
 def get_tables_to_replicate():
     """
     Return an ordered list of database tables to replicate when provisioning a new schema.
+
+    Tables which don't exist in main are skipped (with a warning), since there is nothing to copy. A model can
+    resolve without having a table in main, e.g. one a plugin created in a branch which hasn't been merged.
     """
     tables = set()
+    missing_tables = set()
+    existing_tables = set(connection.introspection.table_names())
 
-    branch_aware_models = [
-        ot.model_class() for ot in get_branchable_object_types()
-        if ot.model_class() is not None
-    ]
+    def add_table(db_table):
+        if db_table in existing_tables:
+            tables.add(db_table)
+        else:
+            missing_tables.add(db_table)
+
+    branch_aware_models = [ot.model_class() for ot in get_branchable_object_types() if ot.model_class() is not None]
     for model in branch_aware_models:
-
         # Capture the model's table
-        tables.add(model._meta.db_table)
+        add_table(model._meta.db_table)
 
         # Capture any M2M fields which reference other replicated models
         for m2m_field in model._meta.local_many_to_many:
@@ -350,7 +399,35 @@ def get_tables_to_replicate():
                 m2m_table = m2m_field.through._meta.db_table
             else:
                 m2m_table = m2m_field._get_m2m_db_table(model._meta)
-            tables.add(m2m_table)
+            add_table(m2m_table)
+
+    # A model that a plugin's resolver makes branchable without change logging has no branching
+    # feature, but the router sends its queries to the branch, so the branch needs its table too.
+    if _branching_resolvers:
+        from netbox.models.features import ChangeLoggingMixin
+
+        for model in apps.get_models(include_auto_created=True):
+            meta = model._meta
+            if (
+                meta.db_table not in tables
+                and meta.db_table in existing_tables
+                and meta.managed
+                and not meta.proxy
+                and not issubclass(model, ChangeLoggingMixin)
+                and supports_branching(model)
+            ):
+                tables.add(meta.db_table)
+
+                # M2M writes follow the instance's database, so the branch needs the through tables too
+                for m2m_field in meta.local_many_to_many:
+                    if hasattr(m2m_field, 'through'):
+                        m2m_table = m2m_field.through._meta.db_table
+                    else:
+                        m2m_table = m2m_field._get_m2m_db_table(meta)
+                    add_table(m2m_table)
+
+    if missing_tables:
+        logger.warning('Not replicating tables missing from main: %s', ', '.join(sorted(missing_tables)))
 
     return sorted(tables)
 
@@ -359,6 +436,7 @@ class ListHandler(logging.Handler):
     """
     A logging handler which appends log messages to list passed on initialization.
     """
+
     def __init__(self, *args, queue, **kwargs):
         super().__init__(*args, **kwargs)
         self.queue = queue
@@ -372,6 +450,7 @@ class ChangeSummary:
     """
     A record indicating the number of changes which were made between a start and end time.
     """
+
     start: datetime.datetime
     end: datetime.datetime
     count: int
@@ -408,6 +487,7 @@ class _DeletedKey:
     Sentinel marking a dict key that should be removed (rather than set to None)
     during a deep merge. See ``diff_for_merge``.
     """
+
     __slots__ = ()
 
     def __repr__(self):
@@ -493,7 +573,7 @@ def _deep_merge_dict(target, source):
     return target
 
 
-def update_object(instance, data, using):
+def update_object(instance, data, using, released_values=None):
     """
     Set an attribute on an object depending on the type of model field.
 
@@ -504,11 +584,16 @@ def update_object(instance, data, using):
 
     The migrator hook is internal and subject to change; external plugins
     should not rely on it.
+
+    ``released_values`` holds unique values UniqueValueReleaser NULLed in the row; the snapshot logs them instead.
     """
     # Avoid AppRegistryNotReady exception
     from taggit.managers import TaggableManager
+
     logger = logging.getLogger('netbox_branching.utilities.update_object')
     instance.snapshot()
+    if released_values:
+        instance._prechange_snapshot.update(released_values)
     m2m_assignments = {}
 
     data = resolve_objectchange_field_migration(type(instance), data)
@@ -554,6 +639,101 @@ def update_object(instance, data, using):
         m2m_manager.set(value)
 
 
+@cache
+def _nullable_unique_fields(model):
+    """
+    Return (field, constraint) for each nullable field of the model's UniqueConstraints whose NULLs are distinct.
+    """
+    return tuple(
+        (field, constraint)
+        for constraint in model._meta.constraints
+        if isinstance(constraint, UniqueConstraint) and constraint.fields and constraint.nulls_distinct is not False
+        for field in (model._meta.get_field(name) for name in constraint.fields)
+        if field.null
+    )
+
+
+class UniqueValueReleaser:
+    """
+    Replays the unlogged step that lets a group of UPDATEs hand unique values between objects (e.g. swapping
+    positions): before an UPDATE writes a value held by another object whose own later UPDATE in the group moves
+    it away, that object's field is NULLed with a queryset update, skipping validation and signals as the source
+    did. Each change is validated on its own, so replaying the UPDATEs alone would collide. Replay order is never
+    changed; with ``per_request``, only a later UPDATE from the same request counts as moving the value away.
+    """
+
+    def __init__(self, changes, reverse=False, per_request=False):
+        self.changes = changes
+        self.per_request = per_request
+        self.targets = {}  # index -> (moved unique field values, full target snapshot)
+        self.pending = defaultdict(list)  # (model, pk) -> [(index, moved unique field values)]
+        for index, change in enumerate(changes):
+            if change.action != ObjectChangeActionChoices.ACTION_UPDATE:
+                continue
+            model = change.changed_object_type.model_class()
+            # Raw snapshots: the cached *_clean views must not be built before apply() runs data migrators
+            source, target = change.prechange_data or {}, change.postchange_data or {}
+            if reverse:
+                source, target = target, source
+            moved = {
+                field.name: target[field.name]
+                for field, _ in _nullable_unique_fields(model)
+                if field.name in target and target[field.name] != source.get(field.name)
+            }
+            if moved:
+                self.targets[index] = (moved, target)
+                self.pending[(model, change.changed_object_id)].append((index, moved))
+
+    def _moves_away(self, model, pk, field_name, value, index):
+        request_id = self.changes[index].request_id
+        return any(
+            i > index
+            and field_name in moved
+            and moved[field_name] != value
+            and (not self.per_request or self.changes[i].request_id == request_id)
+            for i, moved in self.pending.get((model, pk), ())
+        )
+
+    def release(self, index, change, using, logger):
+        """
+        Free the unique values the UPDATE at ``index`` writes, before it is applied.
+        """
+        if index not in self.targets:
+            return
+        moved, target = self.targets[index]
+        model = change.changed_object_type.model_class()
+        manager = model._base_manager.using(using)
+        for field, constraint in _nullable_unique_fields(model):
+            if (value := moved.get(field.name)) is None:
+                continue
+            fields = [model._meta.get_field(name) for name in constraint.fields]
+            lookup = {f.attname: target[f.name] for f in fields if f.name in target}
+            if missing := [f.attname for f in fields if f.attname not in lookup]:
+                if (current := manager.filter(pk=change.changed_object_id).values(*missing).first()) is None:
+                    continue
+                lookup.update(current)
+            if None in lookup.values():
+                continue
+            holders = manager.filter(**lookup).exclude(pk=change.changed_object_id)
+            if constraint.condition is not None:
+                holders = holders.filter(constraint.condition)
+            for pk, original in holders.values_list('pk', field.attname):
+                if self._moves_away(model, pk, field.name, value, index):
+                    logger.debug(f'Releasing {field.name}={value!r} from {model._meta.verbose_name} {pk}')
+                    manager.filter(pk=pk).update(**{field.attname: None})
+                    self._keep_original(model, pk, field.name, original, index)
+
+    def _keep_original(self, model, pk, field_name, original, index):
+        # The holder's next change snapshots the NULLed row, so hand it the released value to log as prechange
+        original = json.loads(json.dumps(original, cls=DjangoJSONEncoder))  # as the change log serializes it
+        for change in self.changes[index + 1 :]:
+            if change.changed_object_type.model_class() is model and change.changed_object_id == pk:
+                if change.released_values is None:
+                    change.released_values = {}
+                change.released_values.setdefault(field_name, original)
+                return
+
+
 def record_applied_change(instance, branch, **kwargs):
     """
     Create a new AppliedChange instance mapping an applied ObjectChange to its Branch.
@@ -587,38 +767,45 @@ def get_active_branch(request):
     """
     Return the active Branch, or None if no branch is active.
 
-    Raises BranchNotReady if the request names a branch which exists but is not usable. Always
-    returns a Branch or None otherwise; never a response object, as callers install the return
-    value as the active branch.
+    Raises BranchNotReady if the request names a branch which exists but is not usable, and
+    Branch.DoesNotExist if it names one which does not exist at all. Always returns a Branch or
+    None otherwise; never a response object, as callers install the return value as the active
+    branch. Callers which cannot refuse the request must treat both exceptions as "no branch".
     """
     # The active Branch may be specified by HTTP header for REST & GraphQL API requests.
     from .models import Branch
-    if is_api_request(request) and BRANCH_HEADER in request.headers:
-        branch = Branch.objects.get(backend_id=request.headers.get(BRANCH_HEADER))
+
+    # A background job receives a NetBoxFakeRequest, which has no headers attribute (#675).
+    if is_api_request(request) and BRANCH_HEADER_META in request.META:
+        branch = Branch.objects.get(backend_id=request.META[BRANCH_HEADER_META])
         if not branch.ready:
-            raise BranchNotReady(f"Branch {branch} is not ready for use (status: {branch.status})")
+            raise BranchNotReady(f'Branch {branch} is not ready for use (status: {branch.status})')
         return branch
 
     # Branch activated/deactivated by URL query parameter
+    # Requests from background jobs have no message storage (#675).
     if QUERY_PARAM in request.GET:
         if backend_id := request.GET.get(QUERY_PARAM):
             branch = Branch.objects.get(backend_id=backend_id)
             if branch.ready:
-                if (
-                    backend_id != request.COOKIES.get(COOKIE_NAME)
-                    and not getattr(request, '_branch_activation_notified', False)
+                if backend_id != request.COOKIES.get(COOKIE_NAME) and not getattr(
+                    request, '_branch_activation_notified', False
                 ):
-                    messages.success(request, _("Activated branch {branch}").format(branch=branch))
+                    messages.success(request, _('Activated branch {branch}').format(branch=branch), fail_silently=True)
                     request._branch_activation_notified = True
                 return branch
             if not getattr(request, '_branch_activation_notified', False):
-                messages.error(request, _("Branch {branch} is not ready for use (status: {status})").format(
-                    branch=branch, status=branch.status
-                ))
+                messages.error(
+                    request,
+                    _('Branch {branch} is not ready for use (status: {status})').format(
+                        branch=branch, status=branch.status
+                    ),
+                    fail_silently=True,
+                )
                 request._branch_activation_notified = True
             return None
         if not getattr(request, '_branch_activation_notified', False):
-            messages.success(request, _("Deactivated branch"))
+            messages.success(request, _('Deactivated branch'), fail_silently=True)
             request._branch_activation_notified = True
         request.COOKIES.pop(COOKIE_NAME, None)  # Delete cookie if set
         return None
@@ -666,12 +853,12 @@ def get_sql_results(cursor):
     """
     Return the results of the most recent SQL query as a list of named tuples.
     """
-    Result = namedtuple("Result", [col[0] for col in cursor.description])
-    return [
-        Result(*row) for row in cursor.fetchall()
-    ]
+    Result = namedtuple('Result', [col[0] for col in cursor.description])
+    return [Result(*row) for row in cursor.fetchall()]
 
 
+# Register at module import, not in AppConfig.ready(), so this processor wraps event_tracking.
+# event_tracking serializes event data on exit, and the branch must still be active then.
 @register_request_processor
 def ActiveBranchContextManager(request):
     """
@@ -680,12 +867,23 @@ def ActiveBranchContextManager(request):
     if not request or request.path in EXEMPT_PATHS:
         return nullcontext()
 
+    # This module can load when the plugin is not installed, and the models import then fails (#649).
+    # The check is here because apps.is_installed() raises before the app registry is ready.
+    if not apps.is_installed('netbox_branching'):
+        return nullcontext()
+
     # This runs ahead of BranchMiddleware (plugin middleware is appended after NetBox's
     # CoreMiddleware, which applies the request processors), so it is reached even for requests
-    # the middleware is about to refuse with a 400. Leave the branch inactive and let it do so.
+    # the middleware is about to refuse with a 400 — whether the branch named is unready
+    # (BranchNotReady) or absent entirely (ObjectDoesNotExist). Leave the branch inactive and let
+    # the middleware refuse the request.
+    #
+    # Caught explicitly rather than left to apply_request_processors(), whose blanket
+    # `except Exception` would also stop the branch being activated but would report this
+    # expected refusal as a failed request processor on every such request.
     try:
         branch = get_active_branch(request)
-    except BranchNotReady:
+    except (BranchNotReady, ObjectDoesNotExist):
         return nullcontext()
 
     if branch:
@@ -698,6 +896,7 @@ class BranchActionIndicator:
     """
     An indication of whether a particular branch action is permitted. If not, an explanatory message must be provided.
     """
+
     permitted: bool
     message: str = ''
 
@@ -715,6 +914,7 @@ def _get_rq_job_status(job):
     # import time (and utilities.rqworker imports django_rq). Hoisting either one pulls that read
     # into a window where django.conf.settings is only half-built.
     import django_rq
+
     from utilities.rqworker import get_queue_for_model
 
     try:
@@ -722,16 +922,16 @@ def _get_rq_job_status(job):
         # legacy jobs recorded before Job.queue_name was introduced (NetBox 4.5.2).
         queue_name = job.queue_name or get_queue_for_model(job.object_type.model if job.object_type else None)
         rq_job = django_rq.get_queue(queue_name).fetch_job(str(job.job_id))
-    except Exception as e:  # noqa: BLE001 — Redis being unavailable must not break the caller
-        logger.debug(f"Unable to retrieve RQ job for job {job.pk}: {e}")
+    except Exception as e:
+        logger.debug(f'Unable to retrieve RQ job for job {job.pk}: {e}')
         return None
 
     if rq_job is None:
         return RQ_JOB_MISSING
     try:
         return rq_job.get_status()
-    except Exception as e:  # noqa: BLE001 — get_status() raises if the job vanished mid-call
-        logger.debug(f"Unable to read RQ status for job {job.pk}: {e}")
+    except Exception as e:
+        logger.debug(f'Unable to read RQ status for job {job.pk}: {e}')
         return RQ_JOB_MISSING
 
 

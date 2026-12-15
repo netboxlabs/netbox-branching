@@ -15,15 +15,16 @@ migrations to it) from everything built on top of it. The tests here cover:
 Real schema DDL is exercised by ``test_branches.py``; nothing here provisions a
 branch.
 """
+
 import warnings
 from unittest import mock
 
-from dcim.models import Site
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
 from django.test import TestCase, override_settings
 
+from dcim.models import Site
 from netbox_branching import backends
 from netbox_branching.backends import (
     PLUGIN_NAME,
@@ -60,6 +61,7 @@ class DummyBranchingBackend(BranchingBackend):
     path, so the call log is per-instance and is read back via
     ``get_branching_backend()`` rather than from a fixture.
     """
+
     connection_alias_prefix = 'dummy_'
 
     def __init__(self):
@@ -108,6 +110,7 @@ class TemplateMigrationBackend(DummyBranchingBackend):
     A backend which keeps ``BranchingBackend.apply_migrations()`` and overrides only the
     hook, which is what a backend whose branch is an ordinary database does.
     """
+
     connection_alias_prefix = 'template_'
 
     apply_migrations = BranchingBackend.apply_migrations
@@ -130,6 +133,7 @@ class PrefixlessBackend(DummyBranchingBackend):
     A fully-implemented backend whose author simply forgot to declare a
     connection_alias_prefix.
     """
+
     connection_alias_prefix = None
 
 
@@ -138,6 +142,7 @@ class UndeclaredLegacyParamBackend(DummyBranchingBackend):
     A backend naming a parameter as legacy without declaring a default for it, so the
     parameter would be readable from the root of the configuration and from nowhere else.
     """
+
     connection_alias_prefix = 'undeclared_'
     legacy_config_params = ('some_param',)
 
@@ -147,8 +152,9 @@ class ConfigurableBackend(DummyBranchingBackend):
     A backend with its own parameters, one of which it also honours at the root of the
     plugin's configuration for backward compatibility.
     """
+
     connection_alias_prefix = 'configurable_'
-    default_config = {  # noqa: RUF012
+    default_config = {
         'endpoint': 'https://db.example.com',
         'timeout': 30,
     }
@@ -156,7 +162,6 @@ class ConfigurableBackend(DummyBranchingBackend):
 
 
 class GetBranchingBackendTestCase(TestCase):
-
     @override_settings(PLUGINS_CONFIG=DEFAULT_HOST_CONFIG)
     def test_default_backend_is_the_schema_backend(self):
         self.assertIsInstance(get_branching_backend(), SchemaBranchingBackend)
@@ -183,16 +188,20 @@ class GetBranchingBackendTestCase(TestCase):
         with self.assertRaises(ImproperlyConfigured):
             get_branching_backend()
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend': 'netbox_branching.tests.test_backends.NotABackend'},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend': 'netbox_branching.tests.test_backends.NotABackend'},
+        }
+    )
     def test_non_backend_class_raises(self):
         with self.assertRaises(ImproperlyConfigured):
             get_branching_backend()
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend': 'netbox_branching.tests.test_backends.PrefixlessBackend'},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend': 'netbox_branching.tests.test_backends.PrefixlessBackend'},
+        }
+    )
     def test_backend_without_a_connection_alias_prefix_raises(self):
         """
         A backend which forgets to declare a prefix must fail at startup rather than
@@ -203,9 +212,11 @@ class GetBranchingBackendTestCase(TestCase):
         with self.assertRaisesRegex(ImproperlyConfigured, 'connection_alias_prefix'):
             get_branching_backend()
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend': 'netbox_branching.tests.test_backends.UndeclaredLegacyParamBackend'},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend': 'netbox_branching.tests.test_backends.UndeclaredLegacyParamBackend'},
+        }
+    )
     def test_backend_with_an_undeclared_legacy_param_raises(self):
         """
         A parameter named in legacy_config_params but missing from default_config could be
@@ -229,7 +240,7 @@ class GetBranchingBackendTestCase(TestCase):
         would answer "enabled" in exactly this situation.
         """
         with plugin_disabled():
-            self.assertIn(PLUGIN_NAME, settings.PLUGINS_CONFIG, msg="Precondition: config survives")
+            self.assertIn(PLUGIN_NAME, settings.PLUGINS_CONFIG, msg='Precondition: config survives')
             self.assertIsNone(get_branching_backend(required=False))
 
     @override_settings(PLUGINS_CONFIG={})
@@ -273,15 +284,19 @@ class BackendConfigTestCase(TestCase):
         self.assertEqual(self.backend.get_config('endpoint'), 'https://db.example.com')
         self.assertEqual(self.schema_backend.get_config('schema_prefix'), 'branch_')
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend_config': {'endpoint': 'https://other.example.com'}},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend_config': {'endpoint': 'https://other.example.com'}},
+        }
+    )
     def test_backend_config_value_is_used(self):
         self.assertEqual(self.backend.get_config('endpoint'), 'https://other.example.com')
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend_config': {'endpoint': 'https://other.example.com'}},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend_config': {'endpoint': 'https://other.example.com'}},
+        }
+    )
     def test_backend_config_need_not_be_exhaustive(self):
         """
         An operator setting one parameter must not have to restate the rest; resolution is
@@ -328,10 +343,14 @@ class BackendConfigTestCase(TestCase):
         self.assertEqual(self.schema_backend.get_config('schema_prefix'), 'legacy_')
         self.assertEqual(self.schema_backend.get_schema_name('abcd1234'), 'legacy_abcd1234')
 
-    @override_settings(PLUGINS_CONFIG={'netbox_branching': {
-        'endpoint': 'https://legacy.example.com',
-        'backend_config': {'endpoint': 'https://current.example.com'},
-    }})
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {
+                'endpoint': 'https://legacy.example.com',
+                'backend_config': {'endpoint': 'https://current.example.com'},
+            }
+        }
+    )
     def test_backend_config_wins_over_a_root_level_value(self):
         self.assertEqual(self.backend.get_config('endpoint'), 'https://current.example.com')
 
@@ -353,17 +372,25 @@ class BackendConfigTestCase(TestCase):
         with self.assertWarnsRegex(FutureWarning, "'schema_prefix'"):
             self.schema_backend.check_deprecated_config()
 
-    @override_settings(PLUGINS_CONFIG={'netbox_branching': {
-        'schema_prefix': 'legacy_',
-        'backend_config': {'schema_prefix': 'current_'},
-    }})
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {
+                'schema_prefix': 'legacy_',
+                'backend_config': {'schema_prefix': 'current_'},
+            }
+        }
+    )
     def test_a_shadowed_root_level_parameter_says_which_value_wins(self):
         with self.assertWarnsRegex(FutureWarning, 'takes effect'):
             self.schema_backend.check_deprecated_config()
 
-    @override_settings(PLUGINS_CONFIG={'netbox_branching': {
-        'backend_config': {'schema_prefix': 'current_', 'main_schema': 'nb', 'provision_workers': 2},
-    }})
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {
+                'backend_config': {'schema_prefix': 'current_', 'main_schema': 'nb', 'provision_workers': 2},
+            }
+        }
+    )
     def test_backend_config_alone_does_not_warn(self):
         self.assertEqual(self._warnings(self.schema_backend), [])
 
@@ -380,10 +407,14 @@ class BackendConfigTestCase(TestCase):
         """
         self.assertEqual(self._warnings(self.backend), [])
 
-    @override_settings(PLUGINS_CONFIG={'netbox_branching': {
-        'main_schema': 'nb',
-        'schema_prefix': 'legacy_',
-    }})
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {
+                'main_schema': 'nb',
+                'schema_prefix': 'legacy_',
+            }
+        }
+    )
     def test_every_misplaced_parameter_is_reported(self):
         """
         One warning per parameter, so an operator moving them does not have to restart
@@ -393,7 +424,7 @@ class BackendConfigTestCase(TestCase):
         self.assertEqual(len(warned), 2)
         for name in ('main_schema', 'schema_prefix'):
             matching = [msg for msg in warned if f"'{name}'" in msg]
-            self.assertEqual(len(matching), 1, msg=f"Expected one warning naming {name}: {warned}")
+            self.assertEqual(len(matching), 1, msg=f'Expected one warning naming {name}: {warned}')
 
     @staticmethod
     def _warnings(backend):
@@ -436,9 +467,7 @@ class SchemaBackendIdentityTestCase(TestCase):
         taken = 'aaaaaaaa'
         Branch(name='Existing', backend_id=taken).save(provision=False)
         with (
-            mock.patch(
-                'netbox_branching.backends.schema.random.choices', return_value=list(taken)
-            ),
+            mock.patch('netbox_branching.backends.schema.random.choices', return_value=list(taken)),
             self.assertRaisesRegex(RuntimeError, 'unique branch ID'),
         ):
             self.backend.generate_branch_id()
@@ -502,7 +531,7 @@ class SchemaBackendIdentityTestCase(TestCase):
         # No identifier was committed, so a retry under a corrected schema_prefix mints a
         # fresh one instead of inheriting the doomed one.
         branch.refresh_from_db()
-        self.assertIsNone(branch.backend_id, msg="An unusable identifier was committed")
+        self.assertIsNone(branch.backend_id, msg='An unusable identifier was committed')
 
     def test_detail_fields_report_no_schema_once_deprovisioned(self):
         """
@@ -516,7 +545,9 @@ class SchemaBackendIdentityTestCase(TestCase):
         self.assertEqual(value, self.backend.get_schema_name(provisioned.backend_id))
 
         archived = Branch(
-            name='Archived', backend_id='arch1234', provisioned=False,
+            name='Archived',
+            backend_id='arch1234',
+            provisioned=False,
             status=BranchStatusChoices.ARCHIVED,
         )
         ((_label, value),) = self.backend.get_detail_fields(archived)
@@ -530,7 +561,9 @@ class SchemaBackendIdentityTestCase(TestCase):
         )
 
         archived = Branch(
-            name='Archived', backend_id='arch1234', provisioned=False,
+            name='Archived',
+            backend_id='arch1234',
+            provisioned=False,
             status=BranchStatusChoices.ARCHIVED,
         )
         self.assertEqual(self.backend.get_api_fields(archived), {'schema': None})
@@ -702,7 +735,7 @@ class ApplyMigrationsTemplateTestCase(TestCase):
         self.assertNotIn(
             'run_migration_plan',
             [call[0] for call in self.backend.calls],
-            msg="The hook ran for a branch with nothing to apply",
+            msg='The hook ran for a branch with nothing to apply',
         )
         self.assertTrue(any('no migrations to apply' in line for line in logs.output))
 
@@ -721,12 +754,12 @@ class ApplyMigrationsTemplateTestCase(TestCase):
         router to main, which may already have been migrated past the columns the branch's
         pending migration depends on.
         """
-        self.assertIsNone(active_branch.get(), msg="Precondition: no branch active")
+        self.assertIsNone(active_branch.get(), msg='Precondition: no branch active')
 
         self._run(plan=[(mock.Mock(), False)])
 
         self.assertEqual(self.backend.branch_active_in_hook, self.branch)
-        self.assertIsNone(active_branch.get(), msg="The branch stayed active after migrating")
+        self.assertIsNone(active_branch.get(), msg='The branch stayed active after migrating')
 
     def test_the_progress_callback_reaches_the_executor(self):
         callback = mock.Mock()
@@ -775,14 +808,17 @@ class SchemaBackendConnectionTestCase(TestCase):
             'OPTIONS': {'sslmode': 'require'},
         }
         config = self.backend.get_connection_config('schema_branch_abc123', default_config)
-        self.assertEqual(config, {
-            'ENGINE': 'django.db.backends.postgresql',
-            'NAME': 'netbox',
-            'OPTIONS': {
-                'sslmode': 'require',
-                'options': '-c search_path=branch_abc123,public',
+        self.assertEqual(
+            config,
+            {
+                'ENGINE': 'django.db.backends.postgresql',
+                'NAME': 'netbox',
+                'OPTIONS': {
+                    'sslmode': 'require',
+                    'options': '-c search_path=branch_abc123,public',
+                },
             },
-        })
+        )
 
     def test_connection_config_returns_none_for_non_branch_alias(self):
         """
@@ -952,16 +988,12 @@ class BackendDelegationTestCase(TestCase):
         self.assertEqual(len(pre), 1)
         self.assertEqual(len(post), 1)
         self.assertTrue(
-            BranchEvent.objects.filter(
-                branch=self.branch, type=BranchEventTypeChoices.PROVISIONED
-            ).exists()
+            BranchEvent.objects.filter(branch=self.branch, type=BranchEventTypeChoices.PROVISIONED).exists()
         )
 
     def test_provision_failure_marks_branch_failed(self):
         with (
-            mock.patch.object(
-                DummyBranchingBackend, 'provision', side_effect=RuntimeError('backend exploded')
-            ),
+            mock.patch.object(DummyBranchingBackend, 'provision', side_effect=RuntimeError('backend exploded')),
             self.assertRaisesRegex(RuntimeError, 'backend exploded'),
         ):
             self.branch.provision(user=None)
@@ -998,7 +1030,7 @@ class BackendDelegationTestCase(TestCase):
 
         self.assertIsNone(
             self.backend.get_registered_connection_params(alias),
-            msg="Connection params survived the destruction of the branch they addressed",
+            msg='Connection params survived the destruction of the branch they addressed',
         )
 
     def test_deprovision_does_not_ask_the_backend_to_name_the_branch(self):
@@ -1081,7 +1113,7 @@ class BackendDelegationTestCase(TestCase):
         self.assertEqual(
             self.backend.params_during_deprovision,
             params,
-            msg="Connection params were evicted before the backend could tear the branch down",
+            msg='Connection params were evicted before the backend could tear the branch down',
         )
 
     def test_pending_migrations_delegates(self):
@@ -1109,11 +1141,7 @@ class BackendDelegationTestCase(TestCase):
 
         self.assertEqual(len(pre), 1)
         self.assertEqual(len(post), 1)
-        self.assertTrue(
-            BranchEvent.objects.filter(
-                branch=self.branch, type=BranchEventTypeChoices.MIGRATED
-            ).exists()
-        )
+        self.assertTrue(BranchEvent.objects.filter(branch=self.branch, type=BranchEventTypeChoices.MIGRATED).exists())
 
     def test_migrate_failure_marks_branch_failed(self):
         self._mark_provisioned()

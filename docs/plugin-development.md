@@ -90,7 +90,7 @@ def my_resolver(model) -> bool | None:
 
 | Return value | Meaning |
 |---|---|
-| `True`  | Model is branchable; route queries to the active branch (still subject to the `exempt_models` filter). |
+| `True`  | Model is branchable; route queries to the active branch, and give new branches their own copy of its table and its M2M through tables (still subject to the `exempt_models` filter). |
 | `False` | Model is not branchable; always route to main. |
 | `None`  | Defer to the next resolver, or to the default `ChangeLoggingMixin` heuristic. |
 
@@ -259,6 +259,7 @@ Since branching relies entirely on the `ObjectChange` log, anything that affects
 
 - If you override `serialize_object()` on your model, ensure it produces a stable, complete representation — the branch merge machinery uses this data to reconstruct and apply changes.
 - Avoid side effects in model `save()` or `delete()` methods that are not captured by `ObjectChange`, as those side effects will not be replayed during a merge.
+- If your model's `save()` maintains dependent objects (as NetBox's `Cable` maintains its `CablePath` records), implement NetBox's `update_dependent_objects()` hook on the model. A merge applies a create with a raw save, which bypasses `save()` entirely; the hook is called once every change has been applied, so the related objects your model derives from are all in place by then.
 - If your plugin mutates branchable objects outside of NetBox's standard views/viewsets (e.g. in a background job or signal receiver), call `obj.snapshot()` before saving. See [Programmatic Modifications](./best-practices.md#programmatic-modifications-scripts-shells-and-custom-code) in the Best Practices guide for why this matters in a branch context.
 
 ## Database Migrations
@@ -545,3 +546,9 @@ The path is resolved once at startup, and `validate_configuration()` is called i
 If a plugin is installed or upgraded after branches have been created, the existing branch schemas will **not** automatically receive the new database migrations. Branches with outstanding migrations will be flagged with the **Pending Migrations** status and can be brought up to date using the **Migrate** action; until they are migrated, they cannot be activated or merged.
 
 The recommended practice is to install or upgrade plugins before creating branches, and to merge or remove all open branches before upgrading a plugin that modifies existing models.
+
+### Making an Existing Model Branchable
+
+An edge case arises when an existing model becomes branchable, e.g. when a plugin release adds change logging or a [branching resolver](#opting-in-register_branching_resolver) to it, or when an operator removes it from [`exempt_models`](#opting-out-exempt_models). Migrating a branch does not add tables for models that were not branchable when it was provisioned, so open branches have no table for the model and changes made to it within them are written directly to main.
+
+Treat such a release as a breaking change, and highlight in its release notes that users must merge (and not revert after upgrading), archive or delete all open branches before upgrading.

@@ -1,18 +1,18 @@
 import uuid
 from datetime import timedelta
 
-from core.choices import ObjectChangeActionChoices
-from dcim.models import Site
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import connections, transaction
 from django.db.models.signals import post_save
-from django.test import RequestFactory, SimpleTestCase, TestCase, TransactionTestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.urls import reverse
-from netbox.context_managers import event_tracking
 
+from core.choices import ObjectChangeActionChoices
+from dcim.models import DeviceType, Site
+from netbox.context_managers import event_tracking
 from netbox_branching.models import Branch, ChangeDiff
-from netbox_branching.tests.utils import provision_branch
+from netbox_branching.tests.utils import FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import activate_branch
 
 User = get_user_model()
@@ -27,12 +27,11 @@ def make_diff(**kwargs):
     return ChangeDiff(
         original=kwargs.get('original', DATA_A),
         modified=kwargs.get('modified', DATA_B),
-        current=kwargs.get('current', None),
+        current=kwargs.get('current'),
     )
 
 
 class AlteredInModifiedTestCase(SimpleTestCase):
-
     def test_returns_changed_keys(self):
         diff = make_diff(original=DATA_A, modified=DATA_B)
         self.assertEqual(diff.altered_in_modified, {'description'})
@@ -57,7 +56,6 @@ class AlteredInModifiedTestCase(SimpleTestCase):
 
 
 class AlteredInCurrentTestCase(SimpleTestCase):
-
     def test_returns_changed_keys(self):
         diff = make_diff(original=DATA_A, current=DATA_C)
         self.assertEqual(diff.altered_in_current, {'description'})
@@ -72,7 +70,6 @@ class AlteredInCurrentTestCase(SimpleTestCase):
 
 
 class OriginalDiffTestCase(SimpleTestCase):
-
     def test_returns_altered_fields(self):
         diff = make_diff(original=DATA_A, modified=DATA_B)
         self.assertEqual(diff.original_diff, {'description': ''})
@@ -88,7 +85,6 @@ class OriginalDiffTestCase(SimpleTestCase):
 
 
 class ModifiedDiffTestCase(SimpleTestCase):
-
     def test_returns_altered_fields(self):
         diff = make_diff(original=DATA_A, modified=DATA_B)
         self.assertEqual(diff.modified_diff, {'description': 'changed'})
@@ -104,7 +100,6 @@ class ModifiedDiffTestCase(SimpleTestCase):
 
 
 class CurrentDiffTestCase(SimpleTestCase):
-
     def test_returns_altered_fields(self):
         diff = make_diff(original=DATA_A, modified=DATA_B, current=DATA_C)
         self.assertEqual(diff.current_diff, {'description': 'main change'})
@@ -173,7 +168,7 @@ class LastUpdatedTestCase(TestCase):
         self.assertGreater(diff.last_updated, original)
 
 
-class MainSideConflictTestCase(TransactionTestCase):
+class MainSideConflictTestCase(FastTeardownTransactionTestCase):
     """
     Conflicts must be recorded when the change in main arrives *after* the branch's
     change. Previously the global-change path in record_change_diff() refreshed
@@ -237,9 +232,7 @@ class MainSideConflictTestCase(TransactionTestCase):
 
     def test_no_conflict_for_main_change_to_unrelated_field(self):
         with event_tracking(self.request):
-            site = Site.objects.create(
-                name='Site 2', slug='site-2', description='original', status='active'
-            )
+            site = Site.objects.create(name='Site 2', slug='site-2', description='original', status='active')
         site_id = site.pk
 
         branch = provision_branch(user=self.user, name='Branch 2')
@@ -422,3 +415,29 @@ class DivergentKeySetTestCase(TestCase):
         )
         diff._update_conflicts()
         self.assertEqual(diff.conflicts, ['retired'])
+
+    def test_counter_cache_fields_ignored(self):
+        """Counters diverge whenever both sides add children, but merge doesn't write them."""
+        diff = ChangeDiff(
+            object_type=ContentType.objects.get_for_model(DeviceType),
+            object_id=1,
+            action=ObjectChangeActionChoices.ACTION_UPDATE,
+            original={'description': '', 'interface_template_count': 0},
+            modified={'description': 'branch', 'interface_template_count': 1},
+            current={'description': '', 'interface_template_count': 2},
+        )
+        diff._update_conflicts()
+        self.assertIsNone(diff.conflicts)
+
+    def test_counter_cache_fields_conflict_on_delete(self):
+        """A counter that moved in main flags a delete that will cascade to main's new children."""
+        diff = ChangeDiff(
+            object_type=ContentType.objects.get_for_model(DeviceType),
+            object_id=1,
+            action=ObjectChangeActionChoices.ACTION_DELETE,
+            original={'description': '', 'interface_template_count': 0},
+            modified=None,
+            current={'description': '', 'interface_template_count': 3},
+        )
+        diff._update_conflicts()
+        self.assertEqual(diff.conflicts, ['interface_template_count'])

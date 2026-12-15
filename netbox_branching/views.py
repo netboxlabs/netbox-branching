@@ -1,26 +1,33 @@
 from collections import defaultdict
 from urllib.parse import urlencode
 
-from core.choices import JobStatusChoices, ObjectChangeActionChoices
-from core.filtersets import ObjectChangeFilterSet
-from core.models import ObjectChange
 from django.contrib import messages
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Count, Min, Q
 from django.shortcuts import redirect, render
 from django.utils.translation import gettext_lazy as _
+
+from core.choices import JobStatusChoices, ObjectChangeActionChoices
+from core.filtersets import ObjectChangeFilterSet
+from core.models import ObjectChange
+from extras.ui.panels import CustomFieldsPanel, TagsPanel
+from netbox.object_actions import BulkExport
+from netbox.ui import layout
+from netbox.ui.breadcrumbs import Breadcrumb
+from netbox.ui.panels import CommentsPanel, PluginContentPanel
 from netbox.views import generic
 from netbox.views.generic.base import BaseMultiObjectView
 from utilities.views import GetReturnURLMixin, ViewTab, register_model_view
 
 from . import filtersets, forms, tables
 from .choices import BranchStatusChoices
-from .constants import QUERY_PARAM
+from .constants import CONFLICTS_PREVIEW_LIMIT, QUERY_PARAM
 from .error_report import get_entry_message, get_merge_recommendations
 from .jobs import MergeBranchJob, MigrateBranchJob, RevertBranchJob, SyncBranchJob
 from .models import Branch, ChangeDiff
 from .object_actions import BulkMigrate
+from .ui import panels
 from .utilities import resolve_changes_summary
 
 #
@@ -42,30 +49,35 @@ class BranchListView(generic.ObjectListView):
 @register_model_view(Branch)
 class BranchView(generic.ObjectView):
     queryset = Branch.objects.all()
+    layout = layout.Layout(
+        layout.Row(
+            layout.Column(
+                panels.BranchPanel(),
+                CustomFieldsPanel(),
+                TagsPanel(),
+                CommentsPanel(),
+                PluginContentPanel('left_page'),
+            ),
+            layout.Column(
+                panels.BranchEventHistoryPanel(),
+                PluginContentPanel('right_page'),
+            ),
+        ),
+        layout.Row(
+            layout.Column(panels.BranchChangeStatsPanel(ObjectChangeActionChoices.ACTION_CREATE), width=4),
+            layout.Column(panels.BranchChangeStatsPanel(ObjectChangeActionChoices.ACTION_UPDATE), width=4),
+            layout.Column(panels.BranchChangeStatsPanel(ObjectChangeActionChoices.ACTION_DELETE), width=4),
+        ),
+        layout.Row(
+            layout.Column(PluginContentPanel('full_width_page')),
+        ),
+    )
 
     def get_extra_context(self, request, instance):
-        qs = instance.get_changes().values_list('changed_object_type').annotate(count=Count('pk'))
         if instance.ready or instance.merged:
-            stats = {
-                'created': {
-                    ContentType.objects.get(pk=ct): count
-                    for ct, count in qs.filter(action=ObjectChangeActionChoices.ACTION_CREATE)
-                },
-                'updated': {
-                    ContentType.objects.get(pk=ct): count
-                    for ct, count in qs.filter(action=ObjectChangeActionChoices.ACTION_UPDATE)
-                },
-                'deleted': {
-                    ContentType.objects.get(pk=ct): count
-                    for ct, count in qs.filter(action=ObjectChangeActionChoices.ACTION_DELETE)
-                },
-            }
-            latest_change = instance.get_changes().order_by('time').last()
             last_job = instance.jobs.order_by('created').last()
             last_merge_job = instance.jobs.filter(name=MergeBranchJob.Meta.name).order_by('created').last()
         else:
-            stats = {}
-            latest_change = None
             last_job = None
             last_merge_job = None
 
@@ -74,14 +86,11 @@ class BranchView(generic.ObjectView):
         recovery_status = BranchStatusChoices.RECOVERY_STATUS.get(instance.status)
 
         return {
-            'stats': stats,
-            'backend_details': instance.backend.get_detail_fields(instance),
             'is_stuck': is_stuck,
             'stuck_job': stuck_job,
             'recovery_status': recovery_status,
             'recovery_status_display': dict(BranchStatusChoices).get(recovery_status, recovery_status),
             'recovery_description': BranchStatusChoices.RECOVERY_DESCRIPTIONS.get(instance.status),
-            'latest_change': latest_change,
             'last_job': last_job,
             'last_job_errored': last_job is not None and last_job.status == JobStatusChoices.STATUS_ERRORED,
             'last_merge_job': last_merge_job,
@@ -90,7 +99,6 @@ class BranchView(generic.ObjectView):
                 and last_merge_job == last_job
                 and last_merge_job.status == JobStatusChoices.STATUS_ERRORED
             ),
-            'conflicts_count': ChangeDiff.objects.filter(branch=instance, conflicts__isnull=False).count(),
         }
 
 
@@ -121,12 +129,8 @@ class BranchDiffView(generic.ObjectChildrenView):
     child_model = ChangeDiff
     filterset = filtersets.ChangeDiffFilterSet
     table = tables.ChangeDiffTable
-    actions = {}  # noqa: RUF012
-    tab = ViewTab(
-        label=_('Diff'),
-        badge=_get_diff_count,
-        permission='netbox_branching.view_branch'
-    )
+    actions = {}
+    tab = ViewTab(label=_('Diff'), badge=_get_diff_count, permission='netbox_branching.view_branch')
 
     def get_children(self, request, parent):
         return ChangeDiff.objects.filter(branch=parent)
@@ -139,6 +143,7 @@ class GroupedChangesViewMixin:
     ChangesTable when `request_id` is present in the query string (drill-down from either
     the Request ID link or a Created/Updated/Deleted count link).
     """
+
     table = tables.ChangesGroupedTable
     flat_table = tables.ChangesTable
 
@@ -149,12 +154,14 @@ class GroupedChangesViewMixin:
     @staticmethod
     def _aggregate(qs):
         groups = list(
-            qs.values('request_id', 'changed_object_type_id', 'user_name').annotate(
+            qs.values('request_id', 'changed_object_type_id', 'user_name')
+            .annotate(
                 time=Min('time'),
                 creates=Count('pk', filter=Q(action=ObjectChangeActionChoices.ACTION_CREATE)),
                 updates=Count('pk', filter=Q(action=ObjectChangeActionChoices.ACTION_UPDATE)),
                 deletes=Count('pk', filter=Q(action=ObjectChangeActionChoices.ACTION_DELETE)),
-            ).order_by('time')
+            )
+            .order_by('time')
         )
         ct_ids = {g['changed_object_type_id'] for g in groups if g['changed_object_type_id']}
         cts = {ct.id: ct for ct in ContentType.objects.filter(id__in=ct_ids)}
@@ -163,6 +170,7 @@ class GroupedChangesViewMixin:
         return groups
 
     def prep_table_data(self, request, queryset, parent):
+        self.branch = parent
         if self._is_drilldown(request):
             return queryset
         return self._aggregate(queryset)
@@ -170,7 +178,9 @@ class GroupedChangesViewMixin:
     def get_table(self, data, request, bulk_actions=True):
         if self._is_drilldown(request):
             self.table = self.flat_table
-        return super().get_table(data, request, bulk_actions)
+        table = super().get_table(data, request, bulk_actions)
+        table.branch = self.branch
+        return table
 
 
 @register_model_view(Branch, 'changes-behind')
@@ -178,11 +188,11 @@ class BranchChangesBehindView(GroupedChangesViewMixin, generic.ObjectChildrenVie
     queryset = Branch.objects.all()
     child_model = ObjectChange
     filterset = ObjectChangeFilterSet
-    actions = {}  # noqa: RUF012
+    actions = {}
     tab = ViewTab(
         label=_('Changes Behind'),
         badge=lambda obj: obj.get_unsynced_changes().count(),
-        permission='netbox_branching.view_branch'
+        permission='netbox_branching.view_branch',
     )
 
     def get_children(self, request, parent):
@@ -194,21 +204,43 @@ class BranchChangesAheadView(GroupedChangesViewMixin, generic.ObjectChildrenView
     queryset = Branch.objects.all()
     child_model = ObjectChange
     filterset = ObjectChangeFilterSet
-    actions = {}  # noqa: RUF012
+    actions = {}
     tab = ViewTab(
         label=_('Changes Ahead'),
         badge=lambda obj: obj.get_unmerged_changes().count(),
-        permission='netbox_branching.view_branch'
+        permission='netbox_branching.view_branch',
     )
 
     def get_children(self, request, parent):
         return parent.get_unmerged_changes().order_by('time')
 
 
+def _get_last_merge_job(branch):
+    return branch.jobs.filter(name=MergeBranchJob.Meta.name).order_by('created').last()
+
+
+def _get_merge_failure_count(branch):
+    job = _get_last_merge_job(branch)
+    return len(job.data.get('report', [])) if job and job.data else 0
+
+
 @register_model_view(Branch, 'job-report')
 class BranchJobReportView(generic.ObjectView):
     queryset = Branch.objects.all()
     template_name = 'netbox_branching/branch_job_report.html'
+    actions = ()
+    tab = ViewTab(
+        label=_('Merge Report'),
+        badge=_get_merge_failure_count,
+        permission='netbox_branching.view_branch',
+        hide_if_empty=True,
+    )
+    layout = layout.Layout(
+        layout.Row(layout.Column(panels.MergeReportSummaryPanel())),
+        layout.Row(layout.Column(panels.MergeReportFailuresPanel())),
+        layout.Row(layout.Column(panels.MergeReportRecommendationsPanel())),
+        layout.Row(layout.Column(panels.MergeReportLogPanel())),
+    )
 
     def _build_report_entries(self, instance, last_job, merge_strategy):
         """Resolve each raw report entry into a display-ready dict with message, recommendations, and object info."""
@@ -233,7 +265,7 @@ class BranchJobReportView(generic.ObjectView):
                     if hasattr(obj, 'get_absolute_url'):
                         object_url = f'{obj.get_absolute_url()}?{urlencode({QUERY_PARAM: instance.backend_id})}'
                     object_str = str(obj)
-                    if not entry.get('value') and (field := entry.get('field')):
+                    if entry.get('value') is None and (field := entry.get('field')):
                         value = getattr(obj, field, None)
                     else:
                         value = entry.get('value')
@@ -242,18 +274,20 @@ class BranchJobReportView(generic.ObjectView):
                     value = entry.get('value')
             else:
                 value = entry.get('value')
-            entries.append({
-                **entry,
-                'value': value,
-                'message': get_entry_message(entry),
-                'recommendations': get_merge_recommendations(entry, merge_strategy=merge_strategy),
-                'object_url': object_url,
-                'object_str': object_str,
-            })
+            entries.append(
+                {
+                    **entry,
+                    'value': value,
+                    'message': get_entry_message(entry),
+                    'recommendations': get_merge_recommendations(entry, merge_strategy=merge_strategy),
+                    'object_url': object_url,
+                    'object_str': object_str,
+                }
+            )
         return entries
 
     def get_extra_context(self, request, instance):
-        last_job = instance.jobs.filter(name=MergeBranchJob.Meta.name).order_by('created').last()
+        last_job = _get_last_merge_job(instance)
         job_data = last_job.data if last_job and last_job.data else {}
         merge_strategy = job_data.get('merge_strategy')
         report_entries = self._build_report_entries(instance, last_job, merge_strategy) if last_job and job_data else []
@@ -278,12 +312,12 @@ class BranchChangesMergedView(GroupedChangesViewMixin, generic.ObjectChildrenVie
     queryset = Branch.objects.all()
     child_model = ObjectChange
     filterset = ObjectChangeFilterSet
-    actions = {}  # noqa: RUF012
+    actions = {}
     tab = ViewTab(
         label=_('Changes Merged'),
         badge=lambda obj: obj.get_merged_changes().count(),
         permission='netbox_branching.view_branch',
-        hide_if_empty=True
+        hide_if_empty=True,
     )
 
     def get_children(self, request, parent):
@@ -294,24 +328,23 @@ class BaseBranchActionView(generic.ObjectView):
     """
     Base view for syncing or merging a Branch.
     """
+
     queryset = Branch.objects.all()
     form = None  # Must be set by derived classes
     template_name = 'netbox_branching/branch_action.html'
     action = None
-    valid_states = (
-        BranchStatusChoices.READY,
-    )
+    valid_states = (BranchStatusChoices.READY,)
 
     def get_required_permission(self):
         return f'netbox_branching.{self.action}_branch'
 
     @staticmethod
     def _get_conflicts_table(branch):
+        # Render a bounded preview; the full list is available on the paginated Diff tab
         conflicts = ChangeDiff.objects.filter(branch=branch, conflicts__isnull=False)
-        conflicts_table = tables.ChangeDiffTable(conflicts)
-        conflicts_table.columns.show('pk')
-
-        return conflicts_table
+        rows = list(conflicts[:CONFLICTS_PREVIEW_LIMIT])
+        count = conflicts.count() if len(rows) == CONFLICTS_PREVIEW_LIMIT else len(rows)
+        return tables.ChangeDiffTable(rows, orderable=False), count
 
     @staticmethod
     def _get_changes_summary(changes_qs):
@@ -322,31 +355,37 @@ class BaseBranchActionView(generic.ObjectView):
           - anything + delete = delete
         Returns dict with 'creates', 'updates', 'deletes' (each {ContentType: count}) and totals.
         """
-        changes = changes_qs.values('action', 'changed_object_type_id', 'changed_object_id')
-
-        object_actions = defaultdict(set)
-        for change in changes:
-            key = (change['changed_object_type_id'], change['changed_object_id'])
-            object_actions[key].add(change['action'])
+        # Collapse changes to one row per object in the database
+        objects = (
+            changes_qs.order_by()
+            .values('changed_object_type_id', 'changed_object_id')
+            .annotate(
+                deleted=Count('pk', filter=Q(action=ObjectChangeActionChoices.ACTION_DELETE)),
+                created=Count('pk', filter=Q(action=ObjectChangeActionChoices.ACTION_CREATE)),
+            )
+            .values_list('changed_object_type_id', 'deleted', 'created')
+        )
 
         creates = defaultdict(int)
         updates = defaultdict(int)
         deletes = defaultdict(int)
 
-        for (ct_id, _obj_id), actions in object_actions.items():
-            if ObjectChangeActionChoices.ACTION_DELETE in actions:
+        for ct_id, deleted, created in objects:
+            if deleted:
                 deletes[ct_id] += 1
-            elif ObjectChangeActionChoices.ACTION_CREATE in actions:
+            elif created:
                 creates[ct_id] += 1
             else:
                 updates[ct_id] += 1
 
         def resolve(counts_dict):
             ct_map = {ct.pk: ct for ct in ContentType.objects.filter(pk__in=counts_dict)}
-            return dict(sorted(
-                {ct_map[ct_id]: count for ct_id, count in counts_dict.items()}.items(),
-                key=lambda item: item[0].model
-            ))
+            return dict(
+                sorted(
+                    {ct_map[ct_id]: count for ct_id, count in counts_dict.items()}.items(),
+                    key=lambda item: item[0].model,
+                )
+            )
 
         return {
             'creates': resolve(creates),
@@ -361,16 +400,19 @@ class BaseBranchActionView(generic.ObjectView):
         return None
 
     def do_action(self, branch, request, form):
-        raise NotImplementedError(f"{self.__class__} must implement action() method.")
+        raise NotImplementedError(f'{self.__class__} must implement action() method.')
 
     def _build_context(self, branch, form, action_permitted):
+        conflicts_table, conflicts_count = self._get_conflicts_table(branch)
         return {
             'branch': branch,
             'action': _('%s Branch') % self.action.title(),
             'action_name': self.action,
             'form': form,
             'action_permitted': action_permitted,
-            'conflicts_table': self._get_conflicts_table(branch),
+            'conflicts_table': conflicts_table,
+            'conflicts_count': conflicts_count,
+            'conflicts_hidden': conflicts_count - len(conflicts_table.rows),
             'changes_summary': self.get_action_summary(branch),
         }
 
@@ -387,9 +429,12 @@ class BaseBranchActionView(generic.ObjectView):
         form = self.form(branch, request.POST, allow_commit=action_permitted)
 
         if branch.status not in self.valid_states:
-            messages.error(request, _(
-                "The branch must be in one of the following states to perform this action: {valid_states}"
-            ).format(valid_states=', '.join(self.valid_states)))
+            messages.error(
+                request,
+                _('The branch must be in one of the following states to perform this action: {valid_states}').format(
+                    valid_states=', '.join(self.valid_states)
+                ),
+            )
         elif form.is_valid():
             return self.do_action(branch, request, form)
 
@@ -406,12 +451,8 @@ class BranchSyncView(BaseBranchActionView):
 
     def do_action(self, branch, request, form):
         # Enqueue a background job to sync the Branch
-        SyncBranchJob.enqueue(
-            instance=branch,
-            user=request.user,
-            commit=form.cleaned_data['commit']
-        )
-        messages.success(request, _("Syncing of branch {branch} in progress").format(branch=branch))
+        SyncBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        messages.success(request, _('Syncing of branch {branch} in progress').format(branch=branch))
 
         return redirect(branch.get_absolute_url())
 
@@ -430,12 +471,8 @@ class BranchMergeView(BaseBranchActionView):
         branch.save()
 
         # Enqueue a background job to merge the Branch
-        MergeBranchJob.enqueue(
-            instance=branch,
-            user=request.user,
-            commit=form.cleaned_data['commit']
-        )
-        messages.success(request, _("Merging of branch {branch} in progress").format(branch=branch))
+        MergeBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        messages.success(request, _('Merging of branch {branch} in progress').format(branch=branch))
 
         return redirect(branch.get_absolute_url())
 
@@ -444,18 +481,12 @@ class BranchMergeView(BaseBranchActionView):
 class BranchRevertView(BaseBranchActionView):
     action = 'revert'
     form = forms.BranchRevertForm
-    valid_states = (
-        BranchStatusChoices.MERGED,
-    )
+    valid_states = (BranchStatusChoices.MERGED,)
 
     def do_action(self, branch, request, form):
         # Enqueue a background job to revert the Branch
-        RevertBranchJob.enqueue(
-            instance=branch,
-            user=request.user,
-            commit=form.cleaned_data['commit']
-        )
-        messages.success(request, _("Reverting branch {branch}").format(branch=branch))
+        RevertBranchJob.enqueue(instance=branch, user=request.user, commit=form.cleaned_data['commit'])
+        messages.success(request, _('Reverting branch {branch}').format(branch=branch))
 
         return redirect(branch.get_absolute_url())
 
@@ -465,6 +496,7 @@ class BranchArchiveView(generic.ObjectView):
     """
     Archive a merged Branch, deleting its database schema but retaining the Branch object.
     """
+
     queryset = Branch.objects.all()
     template_name = 'netbox_branching/branch_archive.html'
 
@@ -474,38 +506,48 @@ class BranchArchiveView(generic.ObjectView):
     @staticmethod
     def _validate(request, branch):
         if branch.status != BranchStatusChoices.MERGED:
-            messages.error(request, _("Only merged branches can be archived."))
+            messages.error(request, _('Only merged branches can be archived.'))
             return redirect(branch.get_absolute_url())
         if not branch.can_revert:
-            messages.error(request, _("Reverting this branch is disallowed per policy."))
+            messages.error(request, _('Reverting this branch is disallowed per policy.'))
             return redirect(branch.get_absolute_url())
         return None
 
     def get(self, request, **kwargs):
         branch = self.get_object(**kwargs)
-        self._validate(request, branch)
+        if response := self._validate(request, branch):
+            return response
         form = forms.ConfirmationForm()
 
-        return render(request, self.template_name, {
-            'branch': branch,
-            'form': form,
-        })
+        return render(
+            request,
+            self.template_name,
+            {
+                'branch': branch,
+                'form': form,
+            },
+        )
 
     def post(self, request, **kwargs):
         branch = self.get_object(**kwargs)
-        self._validate(request, branch)
+        if response := self._validate(request, branch):
+            return response
         form = forms.ConfirmationForm(request.POST)
 
         if form.is_valid():
             branch.archive(user=request.user)
 
-            messages.success(request, _("Branch {branch} has been archived.").format(branch=branch))
+            messages.success(request, _('Branch {branch} has been archived.').format(branch=branch))
             return redirect(branch.get_absolute_url())
 
-        return render(request, self.template_name, {
-            'branch': branch,
-            'form': form,
-        })
+        return render(
+            request,
+            self.template_name,
+            {
+                'branch': branch,
+                'form': form,
+            },
+        )
 
 
 @register_model_view(Branch, 'migrate')
@@ -522,11 +564,15 @@ class BranchMigrateView(generic.ObjectView):
         action_permitted = branch.can_migrate
         form = self.form()
 
-        return render(request, self.template_name, {
-            'branch': branch,
-            'form': form,
-            'action_permitted': action_permitted,
-        })
+        return render(
+            request,
+            self.template_name,
+            {
+                'branch': branch,
+                'form': form,
+                'action_permitted': action_permitted,
+            },
+        )
 
     def post(self, request, **kwargs):
         branch = self.get_object(**kwargs)
@@ -534,18 +580,22 @@ class BranchMigrateView(generic.ObjectView):
         form = self.form(request.POST)
 
         if branch.status != BranchStatusChoices.PENDING_MIGRATIONS:
-            messages.error(request, _("The branch is not ready to be migrated."))
+            messages.error(request, _('The branch is not ready to be migrated.'))
         elif form.is_valid():
             # Enqueue a background job to migrate the Branch
             MigrateBranchJob.enqueue(instance=branch, user=request.user)
-            messages.success(request, _("Migration of branch {branch} in progress").format(branch=branch))
+            messages.success(request, _('Migration of branch {branch} in progress').format(branch=branch))
             return redirect(branch.get_absolute_url())
 
-        return render(request, self.template_name, {
-            'branch': branch,
-            'form': form,
-            'action_permitted': action_permitted,
-        })
+        return render(
+            request,
+            self.template_name,
+            {
+                'branch': branch,
+                'form': form,
+                'action_permitted': action_permitted,
+            },
+        )
 
 
 @register_model_view(Branch, 'recover')
@@ -554,6 +604,7 @@ class BranchRecoverView(generic.ObjectView):
     Reset a branch which is stuck in a transitional status because the job responsible for it is no
     longer running (see issue #622).
     """
+
     queryset = Branch.objects.all()
     template_name = 'netbox_branching/branch_recover.html'
 
@@ -576,7 +627,7 @@ class BranchRecoverView(generic.ObjectView):
     def get(self, request, **kwargs):
         branch = self.get_object(**kwargs)
         if branch.status not in BranchStatusChoices.TRANSITIONAL:
-            messages.error(request, _("This branch is not in a transitional status."))
+            messages.error(request, _('This branch is not in a transitional status.'))
             return redirect(branch.get_absolute_url())
 
         form = forms.RecoverBranchForm(branch)
@@ -586,24 +637,22 @@ class BranchRecoverView(generic.ObjectView):
     def post(self, request, **kwargs):
         branch = self.get_object(**kwargs)
         if branch.status not in BranchStatusChoices.TRANSITIONAL:
-            messages.error(request, _("This branch is not in a transitional status."))
+            messages.error(request, _('This branch is not in a transitional status.'))
             return redirect(branch.get_absolute_url())
 
         form = forms.RecoverBranchForm(branch, request.POST)
         if form.is_valid():
             # Determine this before recovering, since the reset overwrites the branch's status.
-            retry = bool(
-                branch.status in BranchStatusChoices.RECOVERY_RETRYABLE and form.cleaned_data.get('retry')
-            )
+            retry = bool(branch.status in BranchStatusChoices.RECOVERY_RETRYABLE and form.cleaned_data.get('retry'))
             # The operator has explicitly confirmed that the operation is no longer running, so
             # recover the branch even if a job record still claims otherwise (the record may have
             # been purged, or its worker may have died in a way RQ cannot report).
             new_status = branch.force_recover(user=request.user, retry=retry)
             status_label = dict(BranchStatusChoices).get(new_status, new_status)
             if retry:
-                message = _("Branch {branch} has been reset to {status} and the operation re-queued.")
+                message = _('Branch {branch} has been reset to {status} and the operation re-queued.')
             else:
-                message = _("Branch {branch} has been reset to {status}.")
+                message = _('Branch {branch} has been reset to {status}.')
             messages.success(request, message.format(branch=branch, status=status_label))
             return redirect(branch.get_absolute_url())
 
@@ -644,7 +693,8 @@ class BranchBulkMigrateView(GetReturnURLMixin, BaseMultiObjectView):
             form = forms.BulkMigrateBranchForm(request.POST)
             if form.is_valid():
                 branches = [
-                    branch for branch in form.cleaned_data['pk']
+                    branch
+                    for branch in form.cleaned_data['pk']
                     if branch.status == BranchStatusChoices.PENDING_MIGRATIONS and branch.can_migrate
                 ]
                 skipped = len(form.cleaned_data['pk']) - len(branches)
@@ -652,14 +702,10 @@ class BranchBulkMigrateView(GetReturnURLMixin, BaseMultiObjectView):
                 for branch in branches:
                     MigrateBranchJob.enqueue(instance=branch, user=request.user)
                 if count:
-                    messages.success(
-                        request,
-                        _('Queued migration jobs for {count} branch(es).').format(count=count)
-                    )
+                    messages.success(request, _('Queued migration jobs for {count} branch(es).').format(count=count))
                 if skipped:
                     messages.warning(
-                        request,
-                        _('Skipped {skipped} branch(es) that cannot be migrated.').format(skipped=skipped)
+                        request, _('Skipped {skipped} branch(es) that cannot be migrated.').format(skipped=skipped)
                     )
             return redirect(self.get_return_url(request))
 
@@ -669,7 +715,8 @@ class BranchBulkMigrateView(GetReturnURLMixin, BaseMultiObjectView):
             return redirect(self.get_return_url(request))
 
         branches = [
-            branch for branch in form.cleaned_data['pk']
+            branch
+            for branch in form.cleaned_data['pk']
             if branch.status == BranchStatusChoices.PENDING_MIGRATIONS and branch.can_migrate
         ]
         table = self.table(branches, orderable=False)
@@ -680,27 +727,71 @@ class BranchBulkMigrateView(GetReturnURLMixin, BaseMultiObjectView):
 
         form = forms.BulkMigrateBranchForm(initial={'pk': [b.pk for b in branches]})
 
-        return render(request, self.template_name, {
-            'form': form,
-            'table': table,
-            'return_url': self.get_return_url(request),
-        })
+        return render(
+            request,
+            self.template_name,
+            {
+                'form': form,
+                'table': table,
+                'return_url': self.get_return_url(request),
+            },
+        )
 
 
 #
 # Change diffs
 #
 
+
 class ChangeDiffListView(generic.ObjectListView):
     queryset = ChangeDiff.objects.all()
     filterset = filtersets.ChangeDiffFilterSet
     filterset_form = forms.ChangeDiffFilterForm
     table = tables.ChangeDiffTable
+    actions = (BulkExport,)
 
 
 @register_model_view(ChangeDiff)
 class ChangeDiffView(generic.ObjectView):
     queryset = ChangeDiff.objects.all()
+    actions = ()
+    layout = layout.Layout(
+        layout.Row(
+            layout.Column(panels.ChangeDiffPanel()),
+            layout.Column(panels.ChangeDiffConflictsPanel()),
+        ),
+        # Original vs. branch
+        layout.Row(
+            layout.Column(panels.ChangeDiffDataPanel('original', 'altered_in_modified', 'removed'), width=4),
+            layout.Column(panels.ChangeDiffDataPanel('modified', 'altered_in_modified', 'added'), width=4),
+            layout.Column(panels.ChangeDiffDifferencePanel('branch_diff_removed', 'branch_diff_added'), width=4),
+        ),
+        # Original vs. main (only when main has diverged)
+        layout.Row(
+            layout.Column(
+                panels.ChangeDiffDataPanel('original', 'altered_in_current', 'removed', requires='main_diff_added'),
+                width=4,
+            ),
+            layout.Column(
+                panels.ChangeDiffDataPanel('current', 'altered_in_current', 'added', requires='main_diff_added'),
+                width=4,
+            ),
+            layout.Column(
+                panels.ChangeDiffDifferencePanel(
+                    'main_diff_removed', 'main_diff_added', requires='main_diff_added', title=_('Difference (Main)')
+                ),
+                width=4,
+            ),
+        ),
+        layout.Row(
+            layout.Column(PluginContentPanel('left_page')),
+            layout.Column(PluginContentPanel('right_page')),
+        ),
+        layout.Row(
+            layout.Column(PluginContentPanel('full_width_page')),
+        ),
+        breadcrumbs=[Breadcrumb(label=str)],
+    )
 
     def get_extra_context(self, request, instance):
         # Safely compute altered field sets only when the required data is present

@@ -1,39 +1,40 @@
 import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlencode
 
-from core.choices import ObjectChangeActionChoices
-from core.models import ObjectChange
-from dcim.models import Site
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages import get_messages
 from django.core.exceptions import ValidationError
-from django.db import connections
+from django.db import connection, connections
 from django.template.loader import render_to_string
-from django.test import RequestFactory, SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django_rq import get_queue
-from netbox.context import current_request
-from utilities.testing import ViewTestCases, create_tags
 
+from core.choices import JobStatusChoices, ObjectChangeActionChoices
+from core.models import ObjectChange
+from dcim.models import Site
+from extras.models import ConfigContext
+from netbox.context import current_request
+from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import QUERY_PARAM
+from netbox_branching.jobs import MergeBranchJob
 from netbox_branching.models import Branch, ChangeDiff
 from netbox_branching.tables import BranchTable, ChangesGroupedTable, ChangesTable
-from netbox_branching.tests.utils import provision_branch
+from netbox_branching.tests.plugin_testing import PluginTestCases
+from netbox_branching.tests.utils import DEFAULT_HOST_CONFIG, FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import activate_branch
 from netbox_branching.views import BaseBranchActionView, GroupedChangesViewMixin
+from utilities.testing import create_tags
 
 User = get_user_model()
 
 
-class BranchTestCase(ViewTestCases.PrimaryObjectViewTestCase):
+class BranchTestCase(PluginTestCases.PrimaryObjectViewTestCase):
     model = Branch
-
-    def _get_base_url(self):
-        viewname = super()._get_base_url()
-        return f'plugins:{viewname}'
 
     @classmethod
     def setUpTestData(cls):
@@ -54,17 +55,17 @@ class BranchTestCase(ViewTestCases.PrimaryObjectViewTestCase):
         }
 
         cls.csv_data = (
-            "name,description",
-            "Branch 4,Fourth branch",
-            "Branch 5,Fifth branch",
-            "Branch 6,Sixth branch",
+            'name,description',
+            'Branch 4,Fourth branch',
+            'Branch 5,Fifth branch',
+            'Branch 6,Sixth branch',
         )
 
         cls.csv_update_data = (
-            "id,description",
-            f"{branches[0].pk},New description",
-            f"{branches[1].pk},New description",
-            f"{branches[2].pk},New description",
+            'id,description',
+            f'{branches[0].pk},New description',
+            f'{branches[1].pk},New description',
+            f'{branches[2].pk},New description',
         )
 
         cls.bulk_edit_data = {
@@ -109,6 +110,7 @@ class BranchLinkEscapingTestCase(SimpleTestCase):
     query string must URL-encode it. HTML autoescaping alone leaves characters such as
     '&' and '#' meaningful to the URL, splitting or truncating the parameter.
     """
+
     backend_id = 'a&b #c'
     encoded = '_branch=a%26b%20%23c'
 
@@ -121,23 +123,28 @@ class BranchLinkEscapingTestCase(SimpleTestCase):
         )
 
     def test_branch_selector_encodes_backend_id(self):
-        html = render_to_string('netbox_branching/inc/branch_selector.html', {
-            'active_branch': None,
-            'branches': [self._branch()],
-        })
+        html = render_to_string(
+            'netbox_branching/inc/branch_selector.html',
+            {
+                'active_branch': None,
+                'branches': [self._branch()],
+            },
+        )
         self.assertIn(self.encoded, html)
 
     def test_share_button_encodes_backend_id(self):
         obj = SimpleNamespace(get_absolute_url='/dcim/sites/1/')
-        html = render_to_string('netbox_branching/inc/share_button.html', {
-            'active_branch': self._branch(),
-            'object': obj,
-        })
+        html = render_to_string(
+            'netbox_branching/inc/share_button.html',
+            {
+                'active_branch': self._branch(),
+                'object': obj,
+            },
+        )
         self.assertIn(f'/dcim/sites/1/?{self.encoded}', html)
 
 
 class BranchBulkMigrateViewTestCase(TestCase):
-
     @classmethod
     def setUpTestData(cls):
         cls.superuser = User.objects.create_user(username='bulkmigrate_super', is_superuser=True)
@@ -156,10 +163,13 @@ class BranchBulkMigrateViewTestCase(TestCase):
         get_queue('default').connection.flushall()
 
     def test_confirmation_page_shows_only_pending_branches(self):
-        response = self.client.post(self.url, {
-            'pk': [self.pending1.pk, self.pending2.pk, self.ready.pk],
-            'return_url': '/plugins/branching/branches/',
-        })
+        response = self.client.post(
+            self.url,
+            {
+                'pk': [self.pending1.pk, self.pending2.pk, self.ready.pk],
+                'return_url': '/plugins/branching/branches/',
+            },
+        )
         self.assertEqual(response.status_code, 200)
         content = response.content.decode()
         # The form's hidden pk fields should only carry pending branch PKs
@@ -169,31 +179,40 @@ class BranchBulkMigrateViewTestCase(TestCase):
 
     def test_confirm_enqueues_jobs_and_redirects(self):
         with patch('netbox_branching.views.MigrateBranchJob.enqueue') as mock_enqueue:
-            response = self.client.post(self.url, {
-                '_confirm': '1',
-                'pk': [self.pending1.pk, self.pending2.pk],
-                'return_url': '/plugins/branching/branches/',
-            })
+            response = self.client.post(
+                self.url,
+                {
+                    '_confirm': '1',
+                    'pk': [self.pending1.pk, self.pending2.pk],
+                    'return_url': '/plugins/branching/branches/',
+                },
+            )
         self.assertRedirects(response, '/plugins/branching/branches/', fetch_redirect_response=False)
         self.assertEqual(mock_enqueue.call_count, 2)
         msg_texts = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertTrue(any('2' in t and 'branch' in t.lower() for t in msg_texts))
 
     def test_empty_selection_redirects_with_warning(self):
-        response = self.client.post(self.url, {
-            'pk': [self.ready.pk],
-            'return_url': '/plugins/branching/branches/',
-        })
+        response = self.client.post(
+            self.url,
+            {
+                'pk': [self.ready.pk],
+                'return_url': '/plugins/branching/branches/',
+            },
+        )
         self.assertRedirects(response, '/plugins/branching/branches/', fetch_redirect_response=False)
         msg_texts = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertTrue(any('pending' in t.lower() for t in msg_texts))
 
     def test_permission_required(self):
         self.client.force_login(self.unprivileged_user)
-        response = self.client.post(self.url, {
-            'pk': [self.pending1.pk],
-            'return_url': '/plugins/branching/branches/',
-        })
+        response = self.client.post(
+            self.url,
+            {
+                'pk': [self.pending1.pk],
+                'return_url': '/plugins/branching/branches/',
+            },
+        )
         self.assertNotEqual(response.status_code, 200)
 
 
@@ -332,6 +351,90 @@ class BranchActionViewTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
 
 
+class BranchActionConflictsTestCase(TestCase):
+    """
+    Cover conflict acknowledgment on the sync/merge confirmation pages (#713).
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='conflictview_super', is_superuser=True)
+        cls.branch = Branch(name='Conflicted Branch', status=BranchStatusChoices.READY)
+        cls.branch.save(provision=False)
+        for i in range(3):
+            site = Site.objects.create(name=f'Conflict View Site {i}', slug=f'conflict-view-site-{i}')
+            ChangeDiff(
+                branch=cls.branch,
+                object_type=ContentType.objects.get_for_model(Site),
+                object_id=site.pk,
+                action=ObjectChangeActionChoices.ACTION_UPDATE,
+                original={'description': ''},
+                modified={'description': 'branch'},
+                current={'description': 'main'},
+            ).save()
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+        self.url = reverse('plugins:netbox_branching:branch_sync', kwargs={'pk': self.branch.pk})
+
+    def _token(self):
+        return self.client.get(self.url).context['form'].fields['conflicts_token'].initial
+
+    def test_get_limits_conflicts_table(self):
+        with patch('netbox_branching.views.CONFLICTS_PREVIEW_LIMIT', 2):
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['conflicts_count'], 3)
+        self.assertEqual(len(response.context['conflicts_table'].rows), 2)
+        self.assertEqual(response.context['conflicts_hidden'], 1)
+        content = response.content.decode()
+        self.assertIn('3 conflicts were found', content)
+        self.assertIn('There is 1 more conflict not listed above', content)
+        self.assertIn(
+            reverse('plugins:netbox_branching:branch_diff', kwargs={'pk': self.branch.pk}) + '?has_conflicts=True',
+            content,
+        )
+
+    def test_post_without_acknowledgment_is_rejected(self):
+        with patch('netbox_branching.views.SyncBranchJob.enqueue') as mock_enqueue:
+            response = self.client.post(self.url, data={'commit': 'on', 'conflicts_token': self._token()})
+        mock_enqueue.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('All conflicts must be acknowledged', response.content.decode())
+
+    def test_post_with_acknowledgment_enqueues_job(self):
+        with patch('netbox_branching.views.SyncBranchJob.enqueue') as mock_enqueue:
+            response = self.client.post(
+                self.url, data={'commit': 'on', 'acknowledge_conflicts': 'on', 'conflicts_token': self._token()}
+            )
+        mock_enqueue.assert_called_once()
+        self.assertEqual(response.status_code, 302)
+
+    def test_post_with_stale_token_is_rejected(self):
+        token = self._token()
+        site = Site.objects.create(name='Conflict View Site New', slug='conflict-view-site-new')
+        ChangeDiff(
+            branch=self.branch,
+            object_type=ContentType.objects.get_for_model(Site),
+            object_id=site.pk,
+            action=ObjectChangeActionChoices.ACTION_UPDATE,
+            original={'description': ''},
+            modified={'description': 'branch'},
+            current={'description': 'main'},
+        ).save()
+        with patch('netbox_branching.views.SyncBranchJob.enqueue') as mock_enqueue:
+            response = self.client.post(
+                self.url, data={'commit': 'on', 'acknowledge_conflicts': 'on', 'conflicts_token': token}
+            )
+        mock_enqueue.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('conflicts for this branch have changed', response.content.decode())
+        # The re-rendered form carries the current token so the user can acknowledge the new set
+        self.assertEqual(response.context['form']['conflicts_token'].value(), self._token())
+        self.assertNotEqual(token, self._token())
+        self.assertFalse(response.context['form']['acknowledge_conflicts'].value())
+
+
 class BranchArchiveViewTestCase(TestCase):
     """Cover BranchArchiveView: GET, POST happy path, wrong-status path."""
 
@@ -345,12 +448,8 @@ class BranchArchiveViewTestCase(TestCase):
 
     def setUp(self):
         self.client.force_login(self.superuser)
-        self.url_merged = reverse(
-            'plugins:netbox_branching:branch_archive', kwargs={'pk': self.merged.pk}
-        )
-        self.url_ready = reverse(
-            'plugins:netbox_branching:branch_archive', kwargs={'pk': self.ready.pk}
-        )
+        self.url_merged = reverse('plugins:netbox_branching:branch_archive', kwargs={'pk': self.merged.pk})
+        self.url_ready = reverse('plugins:netbox_branching:branch_archive', kwargs={'pk': self.ready.pk})
 
     def test_archive_get_renders_confirmation_for_merged_branch(self):
         response = self.client.get(self.url_merged)
@@ -364,16 +463,17 @@ class BranchArchiveViewTestCase(TestCase):
         mock_archive.assert_called_once()
         self.assertEqual(response.status_code, 302)
 
-    def test_archive_get_for_non_merged_branch_shows_error(self):
-        """
-        BranchArchiveView._validate flashes an error and returns a redirect
-        when status != MERGED. The view calls self._validate but ignores its
-        return value in get(), so the page still renders — but the error
-        message must be present.
-        """
+    def test_archive_get_for_non_merged_branch_redirects_with_error(self):
         response = self.client.get(self.url_ready)
+        self.assertRedirects(response, self.ready.get_absolute_url(), fetch_redirect_response=False)
         msg_texts = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertTrue(any('merged' in t.lower() for t in msg_texts))
+
+    def test_archive_post_for_non_merged_branch_redirects_without_archiving(self):
+        with patch.object(Branch, 'archive') as mock_archive:
+            response = self.client.post(self.url_ready, data={'confirm': 'on'})
+        mock_archive.assert_not_called()
+        self.assertRedirects(response, self.ready.get_absolute_url(), fetch_redirect_response=False)
 
 
 class BranchMigrateViewTestCase(TestCase):
@@ -412,11 +512,12 @@ class BranchMigrateViewTestCase(TestCase):
         self.assertTrue(any('not ready' in t.lower() for t in msg_texts))
 
 
-class ObjectValidationTestCase(TransactionTestCase):
+class ObjectValidationTestCase(FastTeardownTransactionTestCase):
     """
     Test validation behavior for operations on objects that have been deleted in main.
     Ref: Issue #422
     """
+
     serialized_rollback = True
 
     def setUp(self):
@@ -531,7 +632,7 @@ class ObjectValidationTestCase(TransactionTestCase):
             site.full_clean()
 
 
-class BranchMiddlewareTestCase(TransactionTestCase):
+class BranchMiddlewareTestCase(FastTeardownTransactionTestCase):
     serialized_rollback = True
 
     def setUp(self):
@@ -579,7 +680,7 @@ class BranchMiddlewareTestCase(TransactionTestCase):
         response = self.client.get(f'{site_url}?{QUERY_PARAM}=', follow=True)
         messages = list(get_messages(response.wsgi_request))
         self.assertEqual(len(messages), 1)
-        self.assertIn("does not exist in main", str(messages[0]))
+        self.assertIn('does not exist in main', str(messages[0]))
 
         # Clean up
         branch.deprovision()
@@ -618,7 +719,7 @@ class BranchMiddlewareTestCase(TransactionTestCase):
         response = self.client.get(f'{site_url}?{QUERY_PARAM}={branch.backend_id}', follow=True)
         messages_list = list(get_messages(response.wsgi_request))
         warning_messages = [m for m in messages_list if 'does not exist' in str(m)]
-        self.assertGreaterEqual(len(warning_messages), 1, "Expected at least one warning message")
+        self.assertGreaterEqual(len(warning_messages), 1, 'Expected at least one warning message')
         self.assertIn(f"branch '{branch.name}'", str(warning_messages[0]))
         self.assertIn(site_url, str(warning_messages[0]))
 
@@ -796,6 +897,106 @@ class ChangeDiffViewTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
 
 
+class ChangedObjectLinkTestCase(FastTeardownTransactionTestCase):
+    """
+    The Diff tab and the Change Diff page link each changed object as it is in main, leaving objects created in the
+    branch unlinked until it is merged. The Changes Ahead drill-down links objects in the branch with it activated.
+    """
+
+    serialized_rollback = True
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='testuser', is_superuser=True)
+        self.client.force_login(self.user)
+        self.request = RequestFactory().get(reverse('home'))
+        self.request.id = uuid.uuid4()
+        self.request.user = self.user
+
+        with event_tracking(self.request):
+            self.updated = Site.objects.create(name='Updated Site', slug='updated-site')
+            self.deleted = Site.objects.create(name='Deleted Site', slug='deleted-site')
+        self.branch = provision_branch(user=self.user)
+        with activate_branch(self.branch), event_tracking(self.request):
+            self.created = Site.objects.create(name='Created Site', slug='created-site')
+            site = Site.objects.get(pk=self.updated.pk)
+            site.snapshot()
+            site.description = 'changed in branch'
+            site.save()
+            Site.objects.get(pk=self.deleted.pk).delete()
+
+    def tearDown(self):
+        for branch in Branch.objects.all():
+            if branch.connection_name in connections:
+                connections[branch.connection_name].close()
+
+    def _diff(self, site):
+        return ChangeDiff.objects.get(branch=self.branch, object_id=site.pk)
+
+    def _branch_url(self, site):
+        return f'{site.get_absolute_url()}?{urlencode({QUERY_PARAM: self.branch.backend_id})}'
+
+    def test_objects_are_found_in_main(self):
+        created, updated, deleted = (self._diff(site) for site in (self.created, self.updated, self.deleted))
+        self.assertIsNone(created.get_object())
+        self.assertIsNone(created.get_object_url())
+        self.assertEqual(updated.get_object().description, '')
+        self.assertEqual(updated.get_object_url(), self.updated.get_absolute_url())
+        self.assertEqual(deleted.get_object().pk, self.deleted.pk)
+        self.assertEqual(deleted.get_object_url(), self.deleted.get_absolute_url())
+
+    def test_created_object_is_found_once_merged(self):
+        self.branch.merge(user=self.user, commit=True)
+        for status in (BranchStatusChoices.MERGED, BranchStatusChoices.ARCHIVED):
+            with self.subTest(status=status):
+                Branch.objects.filter(pk=self.branch.pk).update(status=status)
+                created, deleted = (self._diff(site) for site in (self.created, self.deleted))
+                self.assertEqual(created.get_object_url(), self.created.get_absolute_url())
+                self.assertIsNone(deleted.get_object())
+
+    def test_objects_are_resolved_with_one_query_per_type(self):
+        ContentType.objects.get_for_model(Site)  # Warm the ContentType cache
+        diffs = list(ChangeDiff.objects.filter(branch=self.branch).select_related('branch'))
+        self.assertEqual(len(diffs), 3)
+        with self.assertNumQueries(1), self.assertNumQueries(0, using=self.branch.connection_name):
+            ChangeDiff.resolve_objects(diffs)
+
+    def test_diff_tab_links_objects(self):
+        response = self.client.get(reverse('plugins:netbox_branching:branch_diff', args=[self.branch.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, f'href="{self.created.get_absolute_url()}')
+        self.assertContains(response, 'Created Site')
+        self.assertContains(response, f'href="{self.updated.get_absolute_url()}"')
+        self.assertContains(response, f'href="{self.deleted.get_absolute_url()}"')
+
+    def test_diff_tab_with_type_missing_from_main(self):
+        # A type whose table exists only in the branch, like a custom object type created there
+        with activate_branch(self.branch), event_tracking(self.request):
+            ConfigContext.objects.create(name='Created Context', data={})
+        table = ConfigContext._meta.db_table
+        with connection.cursor() as cursor:
+            cursor.execute(f'ALTER TABLE public.{table} RENAME TO {table}_hidden')
+        try:
+            response = self.client.get(reverse('plugins:netbox_branching:branch_diff', args=[self.branch.pk]))
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute(f'ALTER TABLE public.{table}_hidden RENAME TO {table}')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Created Context')
+
+    def test_changediff_page_links_object(self):
+        diff = self._diff(self.updated)
+        response = self.client.get(reverse('plugins:netbox_branching:changediff', args=[diff.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'href="{self.updated.get_absolute_url()}"')
+
+    def test_changes_ahead_drilldown_links_object_in_branch(self):
+        url = reverse('plugins:netbox_branching:branch_changes-ahead', args=[self.branch.pk])
+        response = self.client.get(f'{url}?request_id={self.request.id}')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'href="{self._branch_url(self.created)}"')
+        self.assertContains(response, f'href="{self._branch_url(self.updated)}"')
+
+
 class GroupedChangesViewMixinTestCase(TestCase):
     """
     Unit tests for GroupedChangesViewMixin: aggregation logic and table selection.
@@ -851,11 +1052,14 @@ class GroupedChangesViewMixinTestCase(TestCase):
 
         self.assertEqual(len(groups), 3)
         keys = {(g['request_id'], g['changed_object_type_id']) for g in groups}
-        self.assertEqual(keys, {
-            (req_a, self.site_ct.id),
-            (req_b, self.site_ct.id),
-            (req_b, self.device_ct.id),
-        })
+        self.assertEqual(
+            keys,
+            {
+                (req_a, self.site_ct.id),
+                (req_b, self.site_ct.id),
+                (req_b, self.device_ct.id),
+            },
+        )
 
     def test_aggregate_resolves_content_types(self):
         # Verify ContentType lookup happens in a single batched query and attaches the object.
@@ -930,3 +1134,235 @@ class BranchChangesViewTableSelectionTestCase(TestCase):
         self.assertIsInstance(response.context['table'], ChangesTable)
         # Flat table shows both raw rows
         self.assertEqual(len(response.context['table'].rows), 2)
+
+
+@override_settings(PLUGINS_CONFIG=DEFAULT_HOST_CONFIG)
+class BranchDetailLayoutTestCase(TestCase):
+    """
+    Cover the declarative layout on BranchView: the attribute panel, the event history and
+    change-count panels, and the alerts kept in the template.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='layout_super', is_superuser=True)
+        cls.branch = Branch(name='Layout Branch', status=BranchStatusChoices.READY, backend_id='layout01')
+        cls.branch.save(provision=False)
+        # A ready branch must claim a dataset; provisioned is a lifecycle field save() skips.
+        Branch.objects.filter(pk=cls.branch.pk).update(provisioned=True)
+        cls.branch.refresh_from_db()
+        cls.new_branch = Branch(name='Layout New Branch', status=BranchStatusChoices.NEW)
+        cls.new_branch.save(provision=False)
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+
+    def test_ready_branch_renders_panels(self):
+        response = self.client.get(self.branch.get_absolute_url())
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        for text in ('Database schema', 'Event History', 'Created', 'Updated', 'Deleted', 'No changes'):
+            self.assertIn(text, content)
+        self.assertIn(self.branch.backend.get_schema_name(self.branch.backend_id), content)
+        self.assertIn('No field-level conflicts found', content)
+
+    def test_conflicts_link_to_the_diff_tab(self):
+        site = Site.objects.create(name='Layout Conflict Site', slug='layout-conflict-site')
+        ChangeDiff(
+            branch=self.branch,
+            object_type=ContentType.objects.get_for_model(Site),
+            object_id=site.pk,
+            action=ObjectChangeActionChoices.ACTION_UPDATE,
+            original={'description': ''},
+            modified={'description': 'branch'},
+            current={'description': 'main'},
+        ).save()
+        response = self.client.get(self.branch.get_absolute_url())
+        content = response.content.decode()
+        self.assertIn('1 conflict found', content)
+        self.assertIn(
+            reverse('plugins:netbox_branching:branch_diff', kwargs={'pk': self.branch.pk}) + '?has_conflicts=True',
+            content,
+        )
+
+    def test_new_branch_renders_placeholders(self):
+        response = self.client.get(self.new_branch.get_absolute_url())
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertNotIn('No field-level conflicts found', content)
+        self.assertIn('Activate', content)
+
+    def test_pending_migrations_alert_is_rendered(self):
+        with patch.object(Branch, 'pending_migrations', ['dcim.0001_initial']):
+            response = self.client.get(self.branch.get_absolute_url())
+        self.assertIn('pending migrations detected', response.content.decode())
+
+    def test_merge_report_tab_hidden_without_failures(self):
+        response = self.client.get(self.branch.get_absolute_url())
+        self.assertNotIn('Merge Report', response.content.decode())
+
+
+class ChangeDiffLayoutTestCase(TestCase):
+    """Cover the panels on ChangeDiffView, including the conditional main-diff row."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='difflayout_super', is_superuser=True)
+        cls.branch = Branch(name='Diff Layout Branch', status=BranchStatusChoices.READY)
+        cls.branch.save(provision=False)
+        cls.site = Site.objects.create(name='Diff Layout Site', slug='diff-layout-site')
+        cls.site_ct = ContentType.objects.get_for_model(Site)
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+
+    def _make_diff(self, **kwargs):
+        diff = ChangeDiff(
+            branch=self.branch,
+            object_type=self.site_ct,
+            object_id=self.site.pk,
+            action=ObjectChangeActionChoices.ACTION_UPDATE,
+            **kwargs,
+        )
+        diff.save()
+        return diff
+
+    def test_branch_only_change_omits_main_row(self):
+        diff = self._make_diff(
+            original={'name': 'Diff Layout Site', 'description': ''},
+            modified={'name': 'Diff Layout Site', 'description': 'branch'},
+            current={'name': 'Diff Layout Site', 'description': ''},
+        )
+        response = self.client.get(diff.get_absolute_url())
+        content = response.content.decode()
+        self.assertIn(f'Changed in {self.branch.name}', content)
+        self.assertNotIn('Changed in main', content)
+        self.assertNotIn('Difference (Main)', content)
+        self.assertNotIn('btn-yellow', content)  # No edit/delete buttons
+
+    def test_conflicting_change_renders_main_row_and_conflicts(self):
+        diff = self._make_diff(
+            original={'name': 'Diff Layout Site', 'description': ''},
+            modified={'name': 'Diff Layout Site', 'description': 'branch'},
+            current={'name': 'Diff Layout Site', 'description': 'main'},
+        )
+        self.assertEqual(diff.conflicts, ['description'])
+        response = self.client.get(diff.get_absolute_url())
+        content = response.content.decode()
+        self.assertIn('Changed in main', content)
+        self.assertIn('Difference (Main)', content)
+        self.assertIn('border-danger', content)
+        self.assertIn('<code>description</code>', content)
+
+
+class ChangeDiffListViewTestCase(TestCase):
+    """The change diff list offers only the actions ChangeDiff has views for."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='difflist_super', is_superuser=True)
+        cls.branch = Branch(name='Diff List Branch', status=BranchStatusChoices.READY)
+        cls.branch.save(provision=False)
+        site = Site.objects.create(name='Diff List Site', slug='diff-list-site')
+        ChangeDiff(
+            branch=cls.branch,
+            object_type=ContentType.objects.get_for_model(Site),
+            object_id=site.pk,
+            action=ObjectChangeActionChoices.ACTION_CREATE,
+            modified={'name': 'Diff List Site'},
+        ).save()
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+
+    def test_list_omits_unsupported_actions(self):
+        response = self.client.get(reverse('plugins:netbox_branching:changediff_list'))
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertNotIn('name="_edit"', content)
+        self.assertNotIn('name="_delete"', content)
+        self.assertNotIn('="None', content)
+        self.assertNotIn('/None"', content)
+        # The current-view export link; NetBox 4.8 renders it without the element ID 4.7 had
+        self.assertIn('export=table', content)
+
+        response = self.client.get(reverse('plugins:netbox_branching:changediff_list') + '?export=table')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response['Content-Type'].startswith('text/csv'))
+
+
+class BranchJobReportLayoutTestCase(TestCase):
+    """Cover the merge report panels and the tab's visibility."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='report_super', is_superuser=True)
+        cls.branch = Branch(name='Report Branch', status=BranchStatusChoices.MERGED)
+        cls.branch.save(provision=False)
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+        self.url = reverse('plugins:netbox_branching:branch_job-report', kwargs={'pk': self.branch.pk})
+
+    def test_report_without_merge_job(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertIn('No merge has been run for this branch.', content)
+        self.assertNotIn('Merge Failures', content)
+
+    def test_report_with_failures(self):
+        job = self.branch.jobs.create(
+            object_type=ContentType.objects.get_for_model(Branch),
+            job_id=uuid.uuid4(),
+            name=MergeBranchJob.Meta.name,
+            status=JobStatusChoices.STATUS_ERRORED,
+            data={
+                'merge_strategy': 'iterative',
+                'has_unsynced_changes': True,
+                'log': ['Replaying change 1', 'Failed'],
+                'report': [{'model': 'site', 'field': 'name', 'value': 'x', 'error': 'invalid'}],
+            },
+        )
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        for text in ('Merge Failures', 'Recommendations', 'Replaying change 1', 'Iterative', 'out of sync'):
+            self.assertIn(text, content)
+        self.assertIn(job.get_absolute_url(), content)
+        # The tab is shown on the branch page once a report exists
+        response = self.client.get(self.branch.get_absolute_url())
+        self.assertIn('Merge Report', response.content.decode())
+
+
+class BranchStatusAttrTestCase(TestCase):
+    """The status attribute flags the newest job only when it failed to complete."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='statusattr_super', is_superuser=True)
+        cls.branch = Branch(name='Status Attr Branch', status=BranchStatusChoices.READY)
+        cls.branch.save(provision=False)
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+
+    def _add_job(self, status):
+        return self.branch.jobs.create(
+            object_type=ContentType.objects.get_for_model(Branch),
+            job_id=uuid.uuid4(),
+            name='Sync branch',
+            status=status,
+        )
+
+    def test_failed_job_is_flagged(self):
+        job = self._add_job(JobStatusChoices.STATUS_FAILED)
+        content = self.client.get(self.branch.get_absolute_url()).content.decode()
+        self.assertIn('Job failed', content)
+        self.assertIn(job.get_absolute_url(), content)
+
+    def test_only_the_newest_job_counts(self):
+        self._add_job(JobStatusChoices.STATUS_FAILED)
+        self._add_job(JobStatusChoices.STATUS_COMPLETED)
+        content = self.client.get(self.branch.get_absolute_url()).content.decode()
+        self.assertNotIn('Job failed', content)

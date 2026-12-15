@@ -78,6 +78,8 @@ http://netbox:8000/api/dcim/sites/
 
 The branch is effectively "deactivated" for future API requests by simply omitting the header.
 
+A request naming a branch which is not yet ready for use — one still provisioning, for example — is rejected with an HTTP 400 response reading `Selected branch is not ready.` The response deliberately does not name the branch or report its status, as it is returned ahead of REST API authentication. Check the branch's `status` via its own REST API representation, and wait for it to reach `ready` before making requests against it.
+
 !!! note
     The `X-NetBox-Branch` header is required only when making changes to NetBox objects within the context of an active branch. It is **not** required when creating, modifying, or deleting a branch itself.
 
@@ -170,11 +172,12 @@ The plugin also exposes the following read-only endpoints:
 
 ## Syncing & Merging with Conflicts
 
-If conflicting changes exist on a branch (i.e. the same object has been modified in both main and the branch since the last sync), the `sync/` and `merge/` endpoints will return HTTP `409 Conflict` rather than enqueuing a job. The response body includes a `detail` message and a `conflicts` list describing each conflicting change:
+If conflicting changes exist on a branch (i.e. the same object has been modified in both main and the branch since the last sync), the `sync/` and `merge/` endpoints will return HTTP `409 Conflict` rather than enqueuing a job. The response body includes a `detail` message, the total `conflict_count`, and a `conflicts` list describing up to 25 of the most recently updated conflicting changes. To retrieve every conflict, query `/api/plugins/branching/changes/?branch_id=<id>&has_conflicts=True`, which is paginated:
 
 ```json title="Response (409 Conflict)"
 {
     "detail": "All conflicts must be acknowledged before this action can proceed.",
+    "conflict_count": 1,
     "conflicts": [
         {
             "id": 6,
