@@ -50,8 +50,8 @@ RQ_PENDING_STATUSES = ('queued', 'deferred', 'scheduled')
 # DATABASES.keys() is static. Memory overhead is negligible (string references only).
 _branch_connections_tracker = Local(thread_critical=False)
 
-# Removed models created by the migrations being applied to a branch (see creating_removed_models())
-_created_removed_models = ContextVar('created_removed_models', default=frozenset())
+# The table-naming migration operation being applied to a branch, and its from_state (see tracking_model_operations())
+_model_operation = ContextVar('model_operation', default=(None, None))
 
 __all__ = (
     'DELETED',
@@ -65,7 +65,6 @@ __all__ = (
     'activate_branch',
     'clear_mptt_fields',
     'close_old_branch_connections',
-    'creating_removed_models',
     'deactivate_branch',
     'diff_for_merge',
     'full_clean_with_file_check',
@@ -84,6 +83,7 @@ __all__ = (
     'strip_schema_local_references',
     'supports_branching',
     'track_branch_connection',
+    'tracking_model_operations',
     'update_object',
 )
 
@@ -253,7 +253,8 @@ def register_branching_resolver(resolver):
 
 def is_removed_model(model):
     """
-    Return True if the given model is a historical (migration state) model with no counterpart in the live app registry.
+    Return True if the given model is a historical (migration state) model with no counterpart in the live app registry,
+    from an app which has branchable models. A removed model in any other app stays on main, like the rest of its app.
     """
     from django.apps import apps as live_apps
 
@@ -263,41 +264,52 @@ def is_removed_model(model):
     try:
         live_apps.get_model(model._meta.app_label, model._meta.model_name)
     except LookupError:
-        return True
+        return get_branchable_object_types().filter(app_label=model._meta.app_label).exists()
     return False
 
 
 @contextmanager
-def creating_removed_models(migrations):
+def tracking_model_operations():
     """
-    Record the removed models (see is_removed_model()) which the given migrations create, so that a branch being
-    migrated creates and uses them within its own schema.
+    Expose the running table-naming operation (create, rename or table change) and its from_state to
+    removed_model_in_branch(), which needs them to tell where a removed model's table is.
     """
-    from django.apps import apps as live_apps
-    from django.db.migrations.operations import CreateModel
+    from django.db.migrations.operations import AlterModelTable, CreateModel, RenameModel
 
-    labels = set()
-    for migration in migrations:
-        for operation in migration.operations:
-            if isinstance(operation, CreateModel):
-                try:
-                    live_apps.get_model(migration.app_label, operation.name)
-                except LookupError:
-                    labels.add((migration.app_label, operation.name_lower))
-    token = _created_removed_models.set(frozenset(labels))
+    def wrap(original):
+        def database_forwards(self, app_label, schema_editor, from_state, to_state):
+            token = _model_operation.set((self, from_state))
+            try:
+                return original(self, app_label, schema_editor, from_state, to_state)
+            finally:
+                _model_operation.reset(token)
+
+        return database_forwards
+
+    originals = {cls: cls.database_forwards for cls in (CreateModel, RenameModel, AlterModelTable)}
+    for cls, original in originals.items():
+        cls.database_forwards = wrap(original)
     try:
         yield
     finally:
-        _created_removed_models.reset(token)
+        for cls, original in originals.items():
+            cls.database_forwards = original
 
 
 def removed_model_in_branch(model, connection_name, schema_name):
     """
-    Return True if a removed model is created by the migrations being applied to the branch, or its table already
-    exists in the branch schema (e.g. copied there when the branch was provisioned).
+    Return True if a removed model (see is_removed_model()) is being created in the branch, or its table currently
+    exists in the branch schema (e.g. created by an earlier operation, or copied there when the branch was provisioned).
     """
-    if (model._meta.app_label, model._meta.model_name) in _created_removed_models.get():
+    from django.db.migrations.operations import CreateModel, RenameModel
+
+    operation, from_state = _model_operation.get()
+    if isinstance(operation, CreateModel):
         return True
+    if operation is not None:
+        # A rename or table change asks about the new model; its table still has the old name
+        old_name = operation.old_name if isinstance(operation, RenameModel) else operation.name
+        model = from_state.apps.get_model(model._meta.app_label, old_name)
     with connections[connection_name].cursor() as cursor:
         cursor.execute(
             'SELECT 1 FROM pg_tables WHERE schemaname = %s AND tablename = %s', [schema_name, model._meta.db_table]
