@@ -210,10 +210,7 @@ class RequestTestCase(TestCase):
         branch = Branch.objects.first()
         Branch.objects.filter(pk=branch.pk).update(provisioned=False)
 
-        response = self.client.get(
-            reverse('dcim-api:site-list'),
-            HTTP_X_NETBOX_BRANCH=branch.backend_id,
-        )
+        response = self.client.get(reverse('dcim-api:site-list'), headers={'x-netbox-branch': branch.backend_id})
 
         self.assertEqual(response.status_code, 400)
         self.assertIn('Selected branch is not ready', response.content.decode())
