@@ -1307,11 +1307,9 @@ class Branch(JobsMixin, PrimaryModel):
         self.backend.deprovision(self)
 
         # The dataset is gone; the branch must say so, even though backend_id is deliberately
-        # retained. A no-op when the row itself has already been deleted (delete() deprovisions
-        # after the row is gone), where there is nothing left to record it on.
+        # retained. Matches no row when delete() deprovisions after the row is gone.
         self.provisioned = False
-        if self.pk:
-            Branch.objects.filter(pk=self.pk).update(provisioned=False)
+        Branch.objects.filter(pk=self.pk).update(provisioned=False)
 
         # Emit post-deprovision signal
         post_deprovision.send(sender=self.__class__, branch=self)
