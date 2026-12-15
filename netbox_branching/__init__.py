@@ -1,6 +1,6 @@
 __author__ = 'NetBox Labs'
 __email__ = 'support@netboxlabs.com'
-__version__ = '1.2.4'
+__version__ = '1.3.0-beta1'
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -24,8 +24,8 @@ class AppConfig(PluginConfig):
     author = __author__
     author_email = __email__
     base_url = 'branching'
-    min_version = '4.7.0'
-    max_version = '4.7.99'
+    min_version = '4.8.0-beta1'
+    max_version = '4.8.99'
 
     # Remember to update COMPATIBILITY.md when modifying the minimum/maximum supported NetBox versions.
     # NetBox 4.7 replaced django-mptt with a PostgreSQL ltree implementation and moved ltree/denorm

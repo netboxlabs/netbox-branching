@@ -1,5 +1,19 @@
 # Change Log
 
+## v1.3.0-beta1
+
+This beta release adds support for NetBox v4.8.0-beta1. **NetBox v4.8 is now required**; continue to use the 1.2.x series with NetBox v4.7.
+
+### Enhancements
+
+* [#312](https://github.com/netboxlabs/netbox-branching/issues/312) - Enforce object-based permissions on branches
+
+### Bug Fixes
+
+* [#752](https://github.com/netboxlabs/netbox-branching/issues/752) - Include `display_url` in Branch and ChangeDiff API responses
+
+---
+
 ## v1.2.4
 
 ### Bug Fixes
