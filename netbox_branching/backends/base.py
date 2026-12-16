@@ -7,8 +7,8 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.migrations.executor import MigrationExecutor
-from netbox.plugins import get_plugin_config
 
+from netbox.plugins import get_plugin_config
 from netbox_branching.constants import MIGRATE_LOGGER, PLUGIN_NAME, PROVISION_LOGGER
 from netbox_branching.utilities import (
     DynamicSchemaDict,
@@ -122,7 +122,7 @@ class BranchingBackend(ABC):
     # name absent from this mapping is not a parameter of this backend at all, and
     # get_config() rejects it rather than inventing a value for it — so a typo in the
     # backend's own source fails loudly instead of silently reading None.
-    default_config = {}  # noqa: RUF012
+    default_config = {}
 
     # Parameters this backend read from the *root* of the plugin's configuration before
     # `backend_config` existed, and which are still honoured there for backward
@@ -264,8 +264,7 @@ class BranchingBackend(ABC):
         """
         if not suffix:
             raise ValueError(
-                "Cannot derive a connection alias without a branch identifier; the branch "
-                "has not yet been provisioned."
+                'Cannot derive a connection alias without a branch identifier; the branch has not yet been provisioned.'
             )
         return f'{self.connection_alias_prefix}{suffix}'
 
@@ -392,11 +391,16 @@ class BranchingBackend(ABC):
                 return True
 
             from core.models import ObjectType
-            if not ObjectType.objects.using(DEFAULT_DB_ALIAS).filter(
+
+            if (
+                not ObjectType.objects.using(DEFAULT_DB_ALIAS)
+                .filter(
                     app_label=app_label,
                     model=model_name,
                     features__contains=['branching'],
-            ).exists():
+                )
+                .exists()
+            ):
                 return False
         return None
 
@@ -424,9 +428,7 @@ class BranchingBackend(ABC):
         connection = connections[branch.connection_name]
         executor = MigrationExecutor(connection)
         plan = executor.migration_plan(executor.loader.graph.leaf_nodes())
-        return [
-            (migration.app_label, migration.name) for migration, backward in plan
-        ]
+        return [(migration.app_label, migration.name) for migration, backward in plan]
 
     def apply_migrations(self, branch, progress_callback=None):
         """
@@ -456,7 +458,7 @@ class BranchingBackend(ABC):
         executor = MigrationExecutor(connection, progress_callback=progress_callback)
         targets = executor.loader.graph.leaf_nodes()
         if not (plan := executor.migration_plan(targets)):
-            self.migrate_logger.info("Found no migrations to apply")
+            self.migrate_logger.info('Found no migrations to apply')
             return
 
         with activate_branch(branch):
@@ -524,7 +526,7 @@ class BranchingBackend(ABC):
         if name not in self.default_config:
             raise KeyError(
                 f"'{name}' is not a configuration parameter of {type(self).__name__}; a backend's "
-                f"parameters are those declared in its default_config mapping."
+                f'parameters are those declared in its default_config mapping.'
             )
 
         plugin_config = settings.PLUGINS_CONFIG.get(PLUGIN_NAME, {})
@@ -554,7 +556,7 @@ class BranchingBackend(ABC):
                 warnings.warn(
                     f"netbox_branching: '{name}' is set both under 'backend_config' and at the root of "
                     f"PLUGINS_CONFIG['netbox_branching']. The value under 'backend_config' takes effect; "
-                    f"remove the root-level one.",
+                    f'remove the root-level one.',
                     FutureWarning,
                 )
             else:
@@ -562,7 +564,7 @@ class BranchingBackend(ABC):
                     f"netbox_branching: '{name}' is a parameter of the configured branching backend and "
                     f"belongs under 'backend_config'. Setting it at the root of "
                     f"PLUGINS_CONFIG['netbox_branching'] is deprecated and will stop working in a future "
-                    f"release.",
+                    f'release.',
                     FutureWarning,
                 )
 
@@ -591,16 +593,14 @@ class BranchingBackend(ABC):
         if unknown := set(self.get_backend_config()) - set(self.default_config):
             declared = ', '.join(sorted(self.default_config)) or '(none)'
             raise ImproperlyConfigured(
-                f"netbox_branching: unrecognized parameter(s) in "
+                f'netbox_branching: unrecognized parameter(s) in '
                 f"PLUGINS_CONFIG['{PLUGIN_NAME}']['{BACKEND_CONFIG_PARAM}']: "
-                f"{', '.join(sorted(unknown))}. The configured backend "
-                f"({type(self).__name__}) accepts: {declared}."
+                f'{", ".join(sorted(unknown))}. The configured backend '
+                f'({type(self).__name__}) accepts: {declared}.'
             )
 
         if type(settings.DATABASES) is not DynamicSchemaDict:
-            raise ImproperlyConfigured(
-                "netbox_branching: DATABASES must be a DynamicSchemaDict instance."
-            )
+            raise ImproperlyConfigured('netbox_branching: DATABASES must be a DynamicSchemaDict instance.')
         if 'netbox_branching.database.BranchAwareRouter' not in settings.DATABASE_ROUTERS:
             raise ImproperlyConfigured(
                 "netbox_branching: DATABASE_ROUTERS must contain 'netbox_branching.database.BranchAwareRouter'."

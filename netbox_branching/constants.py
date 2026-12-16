@@ -1,7 +1,9 @@
+from django.http import HttpHeaders
 from django.urls import reverse_lazy
 
 try:
     from botocore.exceptions import ClientError as BotocoreClientError
+
     _FILE_NOT_FOUND_EXCEPTIONS = (FileNotFoundError, BotocoreClientError)
 except ImportError:
     _FILE_NOT_FOUND_EXCEPTIONS = (FileNotFoundError,)
@@ -9,6 +11,8 @@ except ImportError:
 __all__ = (
     'BRANCH_ACTIONS',
     'BRANCH_HEADER',
+    'BRANCH_HEADER_META',
+    'CONFLICTS_PREVIEW_LIMIT',
     'COOKIE_NAME',
     'EXEMPT_MODELS',
     'EXEMPT_PATHS',
@@ -35,12 +39,15 @@ PLUGIN_NAME = 'netbox_branching'
 # BranchingBackend.provision_logger / .migrate_logger.
 PROVISION_LOGGER = 'netbox_branching.branch.provision'
 MIGRATE_LOGGER = 'netbox_branching.branch.migrate'
+# Maximum number of conflicts listed on the sync/merge pages and in API 409 responses
+CONFLICTS_PREVIEW_LIMIT = 25
 
 # HTTP cookie
 COOKIE_NAME = 'active_branch'
 
 # HTTP header for API requests
 BRANCH_HEADER = 'X-NetBox-Branch'
+BRANCH_HEADER_META = HttpHeaders.to_wsgi_name(BRANCH_HEADER)
 
 # Branch actions
 BRANCH_ACTIONS = (
@@ -52,9 +59,7 @@ BRANCH_ACTIONS = (
 )
 
 # Paths exempt from branch activation
-EXEMPT_PATHS = (
-    reverse_lazy('api-status'),
-)
+EXEMPT_PATHS = (reverse_lazy('api-status'),)
 
 # URL query parameter name
 QUERY_PARAM = '_branch'
@@ -83,7 +88,6 @@ EXEMPT_MODELS = (
     'extras.notificationgroup',
     'extras.savedfilter',
     'extras.webhook',
-
     # Exempt all models from this plugin and from netbox-changes
     'netbox_branching.*',
     'netbox_changes.*',
@@ -97,7 +101,7 @@ PG_UNIQUE_VIOLATION = '23505'
 # in earlier NetBox releases.
 # TODO: Remove in v0.6.0
 SKIP_INDEXES = (
-    'dcim_cabletermination_termination_type_id_termination_id_idx',     # Removed in dcim.0207_remove_redundant_indexes
+    'dcim_cabletermination_termination_type_id_termination_id_idx',  # Removed in dcim.0207_remove_redundant_indexes
     'vpn_l2vpntermination_assigned_object_type_id_assigned_objec_idx',  # Removed in vpn.0009_remove_redundant_indexes
-    'vpn_tunneltermination_termination_type_id_termination_id_idx',     # Removed in vpn.0009_remove_redundant_indexes
+    'vpn_tunneltermination_termination_type_id_termination_id_idx',  # Removed in vpn.0009_remove_redundant_indexes
 )

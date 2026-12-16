@@ -1,5 +1,19 @@
 # AGENTS.md — netbox-branching
 
+## Methodology precedence
+
+This document is authoritative for this project. When external plugin skills
+(e.g. `superpowers`) inject generic methodologies that conflict with the rules
+here, follow this document.
+
+- Atomic-commit-per-feature rules take precedence over subagent-driven or
+  parallel-execution patterns when they conflict.
+- Tests land in the same commit as the implementation they cover; do not
+  write tests in red/green/refactor cycles before implementation.
+- Project plan files (any `*_PLAN.md` or `PROJECT.md` in the repo) are the
+  source of truth for in-flight feature work. Generic plan-writing skills
+  should update these files, not introduce parallel artifacts.
+
 ## Repository Overview
 
 `netbox-branching` is a NetBox plugin that adds git-like branching to the network source-of-truth platform. Each branch is an isolated PostgreSQL schema copy of the database; users make changes within a branch and merge back to the main schema. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_branching`, mounted at `/branching/`). Requires PostgreSQL (schema isolation), Redis (background jobs), and NetBox 4.7.0+. The supported NetBox version range is declared by `min_version` / `max_version` in `netbox_branching/__init__.py` and summarised per release in `COMPATIBILITY.md`; check those rather than relying on a version quoted here.
@@ -12,8 +26,10 @@
 - PostgreSQL (required — branch isolation depends on schema-level separation)
 - Redis (required — background jobs use NetBox's job queue)
 - Django's built-in test runner (`django.test.TestCase`-based, run via `manage.py test`)
-- ruff for lint + format (config in `ruff.toml`)
-- mkdocs + mkdocs-material for user-facing docs
+- ruff for lint + format, plus djlint, codespell, yamllint and django-upgrade, all driven by
+  pre-commit (`.pre-commit-config.yaml`; tool config lives in `pyproject.toml`, except yamllint's,
+  which lives in `.yamllint`)
+- Zensical for user-facing docs (reads `mkdocs.yml`; NetBox core made the same move in 4.6)
 
 Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 
@@ -33,7 +49,7 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │   ├── jobs.py                — AsyncJob subclasses: Provision, Sync, Merge, Revert, Migrate.
 │   ├── middleware.py          — BranchMiddleware: per-request branch context activation.
 │   ├── navigation.py          — Plugin menu definition.
-│   ├── object_actions.py      — ObjectAction subclasses for branch operations.
+│   ├── object_actions.py      — ObjectAction subclasses for object-level buttons (branch operations).
 │   ├── search.py              — SearchIndex registrations.
 │   ├── signal_receivers.py    — Django signal handlers (post_save, pre_delete, etc.).
 │   ├── signals.py             — Pre/post branch operation signals (pre_sync, post_merge, etc.).
@@ -72,8 +88,13 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │   │   ├── branch_buttons.py
 │   │   └── branch_filters.py
 │   ├── templates/netbox_branching/
+│   │   ├── attrs/             — Templates for custom ObjectAttribute renderers.
 │   │   ├── buttons/
-│   │   └── inc/
+│   │   ├── inc/
+│   │   └── panels/            — Templates for the declarative-layout panels in ui/.
+│   ├── ui/
+│   │   ├── attrs.py           — ObjectAttribute subclasses used by the Branch panel.
+│   │   └── panels.py          — Panel subclasses for the branch, change diff and merge report layouts.
 │   └── tests/
 │       ├── utils.py                    — Shared test utilities.
 │       ├── test_api.py
@@ -91,21 +112,31 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │       ├── test_squash_merge.py
 │       ├── test_sync.py
 │       └── test_views.py
-├── docs/                      — mkdocs site.
+├── docs/                      — Zensical docs site.
 │   ├── models/                — Per-model documentation.
-│   └── using-branches/        — User guides.
+│   ├── using-branches/        — User guides.
+│   ├── development/           — Contributing (includes CONTRIBUTING.md) and releasing guides.
+│   └── releases.md            — Change log.
 ├── testing/
 │   └── configuration.py       — NetBox config used by the test workflow.
 ├── scripts/                   — Packaging verification scripts run by release.yaml.
 │   ├── verify_release_tag.py  — Tag ↔ pyproject ↔ AppConfig ↔ wheel version consistency.
 │   └── verify_wheel_contents.py — Wheel ships templates/migrations, not tests or bytecode.
-├── .github/workflows/         — lint-tests.yaml, release.yaml, claude.yaml.
+├── .github/
+│   ├── workflows/             — test.yml, release.yaml, claude-review.yml, enforce-milestone.yml,
+│   │                              no-blank-issue.yml.
+│   ├── ISSUE_TEMPLATE/        — Issue forms.
+│   ├── labels.yml             — Canonical NBL issue label set (applied with `gh label clone`).
+│   └── pull_request_template.md
+├── .copier-answers.yml        — Scaffold tracking; see "Scaffold" below. Never hand-edit.
+├── .pre-commit-config.yaml    — Lint/format hook stack.
+├── .yamllint                  — YAML lint rules for the yamllint hook.
 ├── AGENTS.md                  — This file.
 ├── CLAUDE.md                  — Shim that pulls in this file.
 ├── COMPATIBILITY.md           — Plugin → NetBox version matrix.
-├── mkdocs.yml
-├── pyproject.toml             — Plugin metadata + dependencies.
-└── ruff.toml                  — Lint config.
+├── CONTRIBUTING.md            — Contribution guide (scaffold-rendered; included by docs/development/contributing.md).
+├── mkdocs.yml                 — Docs config (read by Zensical).
+└── pyproject.toml             — Plugin metadata, dependencies, and all tool config.
 ```
 
 ## Architecture
@@ -195,41 +226,64 @@ Callable validators can be registered for each action (`sync`, `merge`, `migrate
 
 ## Commands
 
-There is no Justfile/Makefile in this repo; commands are raw. Run them inside a NetBox checkout that has this plugin installed and `testing/configuration.py` linked in as `netbox/netbox/configuration.py`.
+There is no Justfile/Makefile in this repo; commands are raw. Run the `manage.py` ones from the root of a NetBox checkout that has this plugin installed in editable mode, with this repo's `testing/configuration.py` loaded via `NETBOX_CONFIGURATION=configuration` and `PYTHONPATH=<this repo>/testing` — the same way CI does it. The rest run from this repo.
 
 | Command | What it does |
 |---|---|
-| `pip install -e '.[dev,test]'` (from this repo) | Install the plugin in editable mode with dev + test extras |
+| `pip install -e '.[dev,test,docs]'` (from this repo) | Install the plugin in editable mode with all extras |
+| `pre-commit install` | Install the git hooks (one time) |
+| `pre-commit run --all-files` | Run the full lint/format stack |
 | `python netbox/manage.py test netbox_branching.tests --keepdb` | Run the full test suite |
 | `python netbox/manage.py test netbox_branching.tests.test_branches --keepdb` | Run a single test module |
-| `ruff check` | Lint |
+| `ruff check` | Lint only (also runs via pre-commit) |
+| `ruff format` | Format only (also runs via pre-commit) |
 | `python netbox/manage.py makemigrations netbox_branching` | Generate Django migrations after model changes |
 | `python netbox/manage.py migrate` | Apply migrations |
 | `python netbox/manage.py runserver` | Start NetBox locally with the plugin loaded |
-| `mkdocs serve` | Preview the user docs |
-| `mkdocs build` | Build static docs site |
+| `zensical serve` | Preview the user docs |
+| `zensical build --strict` | Build static docs site |
 | `python -m build` | Build sdist + wheel (matches the release workflow) |
 
 ## Development
 
-NetBox plugins must run inside a NetBox checkout. The reproducible setup mirrors what CI does (`.github/workflows/lint-tests.yaml`):
+NetBox plugins must run inside a NetBox checkout. The reproducible setup mirrors what CI does (`.github/workflows/test.yml`):
 
 1. Clone NetBox alongside this repo: `git clone https://github.com/netbox-community/netbox.git`
-2. Symlink this repo's `testing/configuration.py` into NetBox: `ln -s "$PWD/nbl-netbox-branching/testing/configuration.py" netbox/netbox/netbox/configuration.py`
+2. Point NetBox at this repo's `testing/configuration.py` without touching the NetBox checkout:
+   ```
+   export NETBOX_CONFIGURATION=configuration
+   export PYTHONPATH="$PWD/netbox-branching/testing"
+   ```
+   (Symlinking the file into `netbox/netbox/netbox/configuration.py` also works, but it overwrites
+   whatever configuration that checkout already has.)
 3. Install NetBox's requirements: `pip install -r netbox/requirements.txt`
-4. Install this plugin in editable mode: `pip install -e '.[dev,test]'`
+4. Install this plugin in editable mode: `pip install -e '.[dev,test,docs]'`
 5. Provision PostgreSQL (`netbox` / `netbox` / `netbox`) and Redis on localhost (default ports)
 6. Run migrations and start the dev server
 
 The `testing/configuration.py` sets `PLUGINS = ['netbox_branching']`, configures `DATABASES` as a `DynamicSchemaDict`, and adds `BranchAwareRouter` to `DATABASE_ROUTERS`.
 
-After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`.
+After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`
+(`testing/configuration.py` sets `DEVELOPER = True`, which NetBox requires for it). Generate migrations
+against a NetBox 4.7.0 checkout, so every core migration they depend on exists at the declared floor.
 
 ## Testing
 
 - Tests use `django.test.TestCase`, **not** pytest. Suites live in `netbox_branching/tests/`.
+- `tests/plugin_testing.py` provides plugin-namespace-aware bases (`PluginTestCases`,
+  `PluginAPIViewTestCases`) that route `reverse()` through `plugins:` / `plugins-api:`.
+  Use these instead of re-implementing `_get_base_url()` per test case.
 - Run via NetBox's test runner: `python netbox/manage.py test netbox_branching.tests --keepdb`. The `--keepdb` flag preserves the test database and branch schemas between runs, which is important for speed.
 - The runner uses NetBox's settings and creates a real PostgreSQL test database — branch schema provisioning and teardown happen against a real database. Do not mock the database.
+- `testing/configuration.py` uses Redis databases 15 (tasks) and 14 (cache) instead of NetBox's default 0 and 1, so tests never share queues or cache with a NetBox that uses them.
+- **Query-count baselines.** View and REST API list tests assert each model's SQL query count against a
+  baseline in `netbox_branching/tests/query_counts.json`. After you add or change a model with a list view,
+  regenerate it by running the suite once with `UPDATE_QUERY_COUNTS=1` (serially; the recorder rejects
+  `--parallel`), then commit the updated file:
+
+  ```
+  UPDATE_QUERY_COUNTS=1 python netbox/manage.py test netbox_branching.tests --keepdb
+  ```
 - Test modules:
 
 | Module | Coverage area |
@@ -250,15 +304,70 @@ After model changes, generate a migration with `python netbox/manage.py makemigr
 | `test_sync.py` | Branch sync operations (comprehensive) |
 | `test_views.py` | Web views |
 
+### Reporting test results
+
+When reporting test results to a human reviewer, include:
+
+- The exact command run.
+- The working directory.
+- Pass/fail count.
+- The full failure output for any failing test.
+
+Do not claim a test passed without running it.
+
 ## CI/CD
 
 GitHub Actions workflows in `.github/workflows/`:
 
-- **`lint-tests.yaml`** — Runs on every PR. Two jobs:
-  - *Linting*: Python 3.12, runs `ruff check` and `mkdocs build`.
-  - *Tests*: Matrix of Python 3.12, 3.13, 3.14 against a configurable NetBox ref (defaults to NetBox's `main` branch; override per-PR with a `test-against:<ref>` label or via `workflow_dispatch`). Spins up PostgreSQL + Redis services, installs the plugin, links `testing/configuration.py`, and runs `python netbox/manage.py test netbox_branching.tests --keepdb`.
-- **`release.yaml`** — Driven by pushing a `v*` tag, not by publishing a GitHub release, so pre-releases follow the same automated path as final releases. Builds sdist + wheel with `python -m build`, runs `twine check`, verifies the tag against the version declared in `pyproject.toml`, `AppConfig.version` and the wheel metadata (`scripts/verify_release_tag.py`), verifies the wheel's contents (`scripts/verify_wheel_contents.py`), rebuilds a wheel from the sdist, and smoke-tests a clean `--no-deps` install whose installed tree is held to the same content checks as the wheel. Only then does it publish to PyPI using OIDC trusted publishing and attach the artifacts to the GitHub release, drafting an empty one (marked as a pre-release when PEP 440 says the version is one) if the tag doesn't already have a release. Release notes are never generated — they are written by hand. Also runs — build and verification only, no publish — on pull requests that touch packaging inputs, which catches a version bump applied to only one of the two declaration sites. A `workflow_dispatch` from a `v*` tag publishes to Test PyPI instead, as an opt-in rehearsal.
-- **`claude.yaml`** — Claude Code automation hook; triggers on issue/PR comments mentioning `@claude`.
+- **`test.yml`** — Runs on every PR. Two jobs, the second gated on the first:
+  - *Lint*: Python 3.12, runs the full `pre-commit` stack (which includes `zensical build`).
+  - *Test*: Matrix of Python 3.12, 3.13, 3.14 against NetBox `main` only (a pinned release would break on features gated on unreleased NetBox changes), each split into three shards that run on separate runners (`merge-squash`, `merge-iterative`, and `rest`; the module lists live in `TEST_SHARDS` in the workflow, and `rest` runs every module the other two don't claim). Each shard spins up PostgreSQL + Redis services, installs the plugin editable, loads `testing/configuration.py` via `NETBOX_CONFIGURATION` + `PYTHONPATH` (no symlink), and runs `python netbox/manage.py test <shard modules> --keepdb`. It can be pointed at another ref with a `test-against:<ref>` PR label. There is no `workflow_dispatch` trigger: running a caller-chosen ref in the default branch's context lets it write to the Actions cache (CodeQL `actions/cache-poisoning`). The Python 3.14 shards collect coverage, which the `coverage` job combines into one report. The suite is not run with `--parallel`: provisioning serialises on PostgreSQL DDL, so in-runner workers barely help.
+  - *Coverage report*: combines the per-shard coverage data files and prints the report.
+- **`release.yaml`** — Driven by pushing a `v*` tag, not by publishing a GitHub release, so pre-releases follow the same automated path as final releases. Builds sdist + wheel with `python -m build`, runs `twine check --strict` (a warning fails the run), verifies the tag against the version declared in `pyproject.toml`, `AppConfig.version` and the wheel metadata (`scripts/verify_release_tag.py`), verifies the wheel's contents (`scripts/verify_wheel_contents.py`), rebuilds a wheel from the sdist, and smoke-tests a clean `--no-deps` install whose installed tree is held to the same content checks as the wheel. Only then does it publish to PyPI using OIDC trusted publishing and attach the artifacts to the GitHub release, drafting an empty one (marked as a pre-release when PEP 440 says the version is one) if the tag doesn't already have a release. Release notes are never generated — they are written by hand. Also runs — build and verification only, no publish — on pull requests that touch packaging inputs, which catches a version bump applied to only one of the two declaration sites. A `workflow_dispatch` from a `v*` tag publishes to Test PyPI instead, as an opt-in rehearsal.
+- **`claude-review.yml`** — Claude Code automation hook; triggers on issue/PR comments mentioning `@claude`.
+
+## Scaffold
+
+This repo is tracked against [`netbox-plugin-scaffold`](https://github.com/netboxlabs/netbox-plugin-scaffold)
+via `.copier-answers.yml`. Pull scaffold improvements with:
+
+```
+copier update --trust
+```
+
+`.copier-answers.yml` is generated — change the answers by re-running Copier, not by editing it:
+`copier update --trust --defaults --vcs-ref=:current: --data <answer>=<value>` from a clean tree.
+
+This plugin is source-available, so `commercial` must stay `false`: it selects the NetBox Limited
+Use License in `LICENSE.md`, `CONTRIBUTING.md` (and its docs page) and the bug report's volunteer
+checkbox. With `true`, an update relicenses the plugin as proprietary.
+
+A few surfaces are deliberately divergent and any `copier update` that touches them must be
+resolved in this repo's favour:
+
+| Surface | Why it diverges |
+|---|---|
+| `.github/workflows/release.yaml` | Publishes on a `v*` tag push rather than a published GitHub release, runs the `scripts/` tag and wheel checks, rehearses on Test PyPI from a tag, and drafts the GitHub release when the tag has none. Keep the `.yaml` name, which the PyPI trusted publisher is registered against; reject the scaffold's `release.yml`. |
+| `docs/development/releasing.md` | Documents the `release.yaml` flow above. |
+| `.github/workflows/test.yml` | Tests NetBox `main` only (the scaffold's `netbox_test_min_ref` / `netbox_test_max_ref` legs break as soon as a feature depends on unreleased NetBox changes), splits each Python version into shards, caches the test database, takes a `test-against:<ref>` PR label, pins PostgreSQL, checks out with `persist-credentials: false`, and combines coverage in a separate job. |
+| `pyproject.toml` `[project].name` | Must stay `netboxlabs-netbox-branching`; the scaffold derives it from `repo_slug`. |
+| `pyproject.toml` `[tool.setuptools]` | Kept as-is because `scripts/verify_wheel_contents.py` asserts against this exact packaging shape. |
+| `pyproject.toml` `[tool.check-manifest]` | Also ignores `docs/using-branches/`, `docs/media/`, `scripts/` and `.github/workflows/*.yaml` (for `release.yaml`), none of which the scaffold has. |
+| `pyproject.toml` `[tool.codespell]` | Ignores `ot`, the conventional loop variable for a NetBox `ObjectType`. |
+| `pyproject.toml` `[tool.coverage.run]` | Omits the scaffold's `concurrency`, `parallel` and `sigterm` settings; the suite never runs with `--parallel` (see CI/CD). |
+| `pyproject.toml` `[tool.djlint]` | Also ignores `H021`, `T002` and `T003`, matching NetBox core's template style. |
+| `netbox_branching/__init__.py` | Keeps the scaffold's header and `AppConfig` attributes through `max_version`, which Copier updates; everything after them is hand-maintained. |
+| `testing/configuration.py` | Wraps `DATABASES` in `DynamicSchemaDict` and adds `BranchAwareRouter`, which branching requires. |
+| `README.md` | Plugin-specific content; keeps the scaffold's Support and License sections. |
+| `AGENTS.md`, `COMPATIBILITY.md`, `docs/index.md`, `docs/configuration.md` | Plugin-specific content; the scaffold's placeholders are rejected. |
+| `docs/features.md`, `docs/quickstart.md` | Intentionally omitted; the plugin's own pages cover them. |
+| `mkdocs.yml` | Plugin nav, plus its own theme features, palette, emoji and Mermaid settings. |
+| `CONTRIBUTING.md` | Runs the tests with `--keepdb`, points to the `DynamicSchemaDict` / `BranchAwareRouter` settings, and notes that PRs are squash-merged. |
+| `.gitignore` | Also ignores `sdist-wheel/` (release workflow output) and local agent state. |
+| `.pre-commit-config.yaml` | Excludes `tests/utils.py` from the test-naming hook and adds the Zensical build hook. |
+
+The scaffold's `graphql/` package is intentionally omitted; this plugin has no GraphQL surface. The `ui/` package is
+maintained by hand (see below), so reject the scaffold's stub for it too.
 
 ## Common Tasks
 
@@ -287,44 +396,109 @@ GitHub Actions workflows in `.github/workflows/`:
 
 ### Bump the supported NetBox version
 
-1. Update `min_version` / `max_version` in `netbox_branching/__init__.py`.
+1. Record the new range with Copier from a clean tree, e.g.
+   `copier update --trust --defaults --vcs-ref=:current: --data netbox_max_version=X.Y.99 --data netbox_test_max_ref=vX.Y.Z`
+   (raise the floor with `netbox_min_version`, `netbox_test_min_ref` and `django_version`). Copier updates
+   `min_version` / `max_version` in `netbox_branching/__init__.py`. It conflicts in `README.md`,
+   `docs/index.md` and `AGENTS.md`, where the scaffold's placeholder text meets this plugin's own content:
+   keep the plugin content, and update any NetBox versions it mentions to the new range.
 2. Update `COMPATIBILITY.md`.
-3. Adjust the NetBox `ref` (or matrix) in `.github/workflows/lint-tests.yaml`.
-4. Run the suite locally against the new version.
-5. Note any compatibility changes or breaking changes in `docs/changelog.md`.
+3. Run the suite locally against the new version.
+4. Drop any shims and version-gated tests that exist only for the now-unsupported NetBox versions.
+5. Note any compatibility changes or breaking changes in `docs/releases.md`.
 
 ### Cut a release
 
-1. Bump `version` in both `pyproject.toml` and `netbox_branching/__init__.py`. The two must agree — `release.yaml` fails the build if they don't, on release PRs as well as on the tag itself.
-2. Update `docs/changelog.md`.
-3. Push a `vX.Y.Z` tag. `release.yaml` builds, verifies, publishes to PyPI, and attaches the sdist and wheel to the GitHub release.
-4. Write the release notes. If the release was created up front, the tag push just attaches the artifacts to it; if the tag was pushed on its own, the workflow leaves an empty draft release to paste the notes into and publish. Nothing is ever generated from commit messages.
-
-Tags must match `vX.Y.Z[designation]`. The designation is what makes a pre-release, and versions are compared after PEP 440 normalisation, so a beta is cut by setting the version to `1.3.0b1` in both files and pushing either spelling of the tag:
+Follow the release checklist in [`docs/development/releasing.md`](./docs/development/releasing.md). Its version bump
+is one Copier command, run from a clean working tree:
 
 ```
-git tag v1.3.0-beta1 && git push origin v1.3.0-beta1   # or: git tag v1.3.0b1
+copier update --trust --defaults --vcs-ref=:current: --data version=X.Y.Z
 ```
 
-PyPI receives `1.3.0b1`, which `pip install netboxlabs-netbox-branching` skips unless the user opts in with `--pre` or pins the exact version, and the draft GitHub release is marked as a pre-release automatically.
+## Where to Fix Bugs
 
-To rehearse a publish without touching production PyPI, run the workflow manually (`workflow_dispatch`) against the tag; that route publishes to Test PyPI and requires a trusted publisher configured there for this project.
+Before writing a fix, decide whether it belongs in this plugin, in NetBox, or in both. Read the
+NetBox checkout next to this repo. Don't stop at what the plugin can see.
+
+- **ObjectChange ordering or gaps usually point to NetBox.** Merge, sync and revert replay NetBox's
+  change log. If a bug comes from records that are out of order, missing, duplicated, or carry an
+  empty or stale `prechange_data` / `postchange_data`, find where NetBox writes them (signal
+  handlers, `snapshot()`, `save()` / `delete()` overrides) and fix it there. Don't paper over a bad
+  log in the merge strategies. Handle logs that already exist in the plugin only when they have to
+  keep working, and say so in the PR.
+- **Keep the plugin model-agnostic.** Don't special-case NetBox models (`if model is Cable`,
+  `isinstance(obj, Interface)`, checks on `app_label` / `model_name`, lists of model names). Fix the
+  general class of problem by relying on things any model can have: field types, FK and generic
+  relations, change-log semantics, `ObjectType.features`, DB constraints and triggers. If the plugin
+  doesn't have enough information to do this, add a generic hook or fix the behaviour in NetBox
+  (or both) rather than hard-coding the model here. If a model-specific check really can't be
+  avoided, flag it in the PR as a known compromise and point to the NetBox issue that would remove
+  it.
 
 ## Conventions and Patterns
 
 - **Plugin code stays in the plugin package.** Don't monkey-patch NetBox.
 - **Use NetBox's mixins and base classes** (`PrimaryModel`, `BaseModel`, `NetBoxModelSerializer`, `NetBoxModelFilterSet`) rather than re-implementing behaviour.
 - **All UI views use `@register_model_view`** from `utilities.views`. All views live in `views.py`.
+- **Detail views use declarative layouts.** `BranchView`, `ChangeDiffView` and `BranchJobReportView` declare a
+  `layout` built from `netbox.ui` panels plus the plugin's own `Panel` subclasses in `ui/panels.py`; the
+  per-model templates only override blocks the layout cannot express (alerts, extra control buttons, title).
 - **FK filters** must declare an explicit `<field>_id = ModelMultipleChoiceFilter(field_name='<field>', ...)` in the filterset; do not rely on `Meta.fields` to auto-generate `_id` variants.
 - **Signal receivers** for Django ORM events (`post_save`, `pre_delete`, etc.) live in `signal_receivers.py` and are imported in `AppConfig.ready()`.
 - **Branch operation signals** (pre/post lifecycle events) are defined in `signals.py` and documented for third-party use.
+- **Object-level buttons** are `ObjectAction` subclasses in `object_actions.py`, paired with templates in
+  `templates/netbox_branching/buttons/`.
 - **Cross-model UI extensions** live in `template_content.py`.
 - **Search registration** lives in `search.py`.
 - **Permissions** use NetBox's standard model permissions (`netbox_branching.view_branch`, etc.).
 - **Exempt models.** Plugin models that should not be branched must be listed in `PLUGINS_CONFIG['netbox_branching']['exempt_models']`. Other plugin authors are responsible for configuring this for their own models.
 - **Migrations.** No squashing has been done; migrations are sequential (0001–0012). Write data migrations using `apps.get_model(...)` and `get_or_create` — ContentType rows may not exist at migration time.
 - **Connection cleanup.** Branch database aliases are dynamically created and not in `DATABASES.keys()`, so Django's built-in `close_old_connections()` misses them. `close_old_branch_connections()` in `utilities.py` is connected to `request_started`/`request_finished` signals to plug this leak (see issue #358).
-- **Linting.** Config in `ruff.toml`. Enabled groups: `E1`–`E3`, `E501`, `W`, `I`, `RET`, `UP`. Line length 120, single quotes, LF endings, `preview = true`. Ignored: `F403`, `F405`, `RET504`, `TRY002`, `UP032`. `netbox_branching` is treated as first-party for import sorting.
+- **Linting.** All tool config lives in `pyproject.toml` except yamllint's (`.yamllint`); there is deliberately no `ruff.toml`. Ruff runs with `preview = true`, line length 120, single quotes, LF endings, and the scaffold's rule set (pycodestyle, pyflakes, isort, pyupgrade, comprehensions, return, simplify, pathlib, bugbear and logging subsets). Ignored: `F403`, `F405`, `RET504`, `SIM102`, `SIM114`, `UP032`. NetBox core apps and `netbox_branching` are both treated as first-party for import sorting. Run everything with `pre-commit run --all-files` rather than invoking the tools individually.
+- **Backwards compatibility for one minor.** Breaking API changes get at least one minor release's worth of
+  deprecation warning before removal.
+- **Generated files.** Deleting or renaming a file that Copier generated stops its scaffold updates. To take one back, see
+  [Taking back a declined file](https://github.com/netboxlabs/netbox-plugin-scaffold/blob/main/docs/maintainer-guide.md#taking-back-a-declined-file).
+
+## Branch and PR Conventions
+
+- Branch naming for issue-linked changes: `<issue-number>-short-description` (for example `1234-cleared-fields`).
+- Ask the user for the issue number when it is not given. Never pick one yourself.
+
+### PR descriptions
+
+Follow [the PR template](./.github/pull_request_template.md). Summarize what changes and the resulting behavior, usually
+in one or two short paragraphs. Include only the context needed to understand the change, and leave the full problem
+statement in the linked issue. Avoid repeating the issue, narrating the diff, or listing every test. Include design
+decisions, compatibility notes, and meaningful validation results where they help reviewers.
+
+### Commit messages and PR titles
+
+For issue-linked changes, follow the traditional [Git commit-message guidelines](https://cbea.ms/git-commit/) with
+NetBox's issue-prefixed subject format:
+
+- Use `Fixes #<issue-id>: <summary>` for bug fixes and `Closes #<issue-id>: <summary>` for all other issue types, such
+  as features, housekeeping, and documentation. Use the same wording for the PR title and final commit subject (PRs are
+  squash-merged, so the title becomes the commit subject).
+- Write the summary in the imperative, starting with a capital letter and without a trailing period. It should work as
+  a release note entry. Aim for about 50 characters for the whole subject, including the issue prefix, while keeping
+  the meaning clear.
+- When a body is needed, separate it from the subject with a blank line. Briefly explain what changes and why, rather
+  than walking through the implementation. Wrap prose at 72 characters.
+- Omit a duplicate `Fixes` or `Closes` reference from the commit footer. Keep the required `Closes: #<issue-id>` line in
+  the PR description.
+- When applicable, add a `Co-authored-by: Name <email>` trailer for each co-author, using their preferred attribution
+  details. Separate the trailer block from the body with a blank line.
+
+For example:
+
+```text
+Fixes #1234: Keep cleared fields empty on refresh
+
+Refreshing an edit form restored the saved value of any field the user
+had cleared, discarding that edit. Cleared fields now stay empty.
+```
 
 ## Troubleshooting
 
@@ -334,13 +508,14 @@ To rehearse a publish without touching production PyPI, run the workflow manuall
 - **Branch stuck in a transitional status** — A background job likely failed. Check the job log in the NetBox UI or database. The job timeout is configurable via `job_timeout` (default 3600 s).
 - **Conflict detected on merge** — `ChangeDiff` found that the same object was modified in both main and the branch since the last sync. Sync the branch first to incorporate main's changes, then re-attempt the merge.
 - **`PENDING_MIGRATIONS` status** — The branch schema is missing Django migrations that have been applied to main. Run `MigrateBranchJob` (or use the Migrate button in the UI) to apply them.
-- **Tests fail with connection errors** — Ensure PostgreSQL and Redis are running and accessible. The test config in `testing/configuration.py` expects both on localhost default ports.
+- **Tests fail with connection errors** — Ensure PostgreSQL and Redis are running and accessible. The test config in `testing/configuration.py` expects both on localhost default ports, with Redis databases 15 and 14.
 - **Branch connections leak over time** — Likely missing the `request_started`/`request_finished` signal hookup for `close_old_branch_connections`. This is registered automatically in `AppConfig.ready()`; confirm the plugin loaded correctly.
 
 ## References
 
 - Plugin README: [`README.md`](./README.md)
 - Compatibility matrix: [`COMPATIBILITY.md`](./COMPATIBILITY.md)
-- User docs (mkdocs): [`docs/`](./docs/)
+- User docs (Zensical): [`docs/`](./docs/)
 - Plugin development guide: [`docs/plugin-development.md`](./docs/plugin-development.md)
 - NetBox plugin docs: <https://netboxlabs.com/docs/netbox/plugins/>
+- Project scaffold: <https://github.com/netboxlabs/netbox-plugin-scaffold>

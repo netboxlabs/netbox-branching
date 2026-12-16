@@ -12,9 +12,10 @@ These are exercised indirectly by every branching test, but failures there
 surface as confusing routing errors. The tests here pin down the contracts of
 each primitive in isolation so regressions can be diagnosed quickly.
 """
-from dcim.models import Site
+
 from django.test import TestCase, override_settings
 
+from dcim.models import Site
 from netbox_branching.backends import SchemaBranchingBackend
 from netbox_branching.contextvars import active_branch
 from netbox_branching.database import BranchAwareRouter
@@ -34,6 +35,7 @@ class PickyBackend(SchemaBranchingBackend):
     A backend which owns every "schema_*" alias but declines to configure one of them,
     standing in for any backend whose ownership test is broader than its config method.
     """
+
     def get_connection_config(self, alias, default_config):
         if alias.endswith('_refused'):
             return None
@@ -45,6 +47,7 @@ class CountingBackend(SchemaBranchingBackend):
     A backend which counts get_connection_alias() calls, standing in for any backend
     which does real work there -- the contract permits it to query the database.
     """
+
     alias_calls = 0
 
     def get_connection_alias(self, branch):
@@ -61,13 +64,15 @@ class DynamicSchemaDictTestCase(TestCase):
     """
 
     def _make(self):
-        return DynamicSchemaDict({
-            'default': {
-                'ENGINE': 'django.db.backends.postgresql',
-                'NAME': 'netbox',
-                'OPTIONS': {'connect_timeout': 10},
+        return DynamicSchemaDict(
+            {
+                'default': {
+                    'ENGINE': 'django.db.backends.postgresql',
+                    'NAME': 'netbox',
+                    'OPTIONS': {'connect_timeout': 10},
+                }
             }
-        })
+        )
 
     def test_schema_key_returns_dynamic_config(self):
         config = self._make()['schema_branch_abc123']
@@ -107,9 +112,11 @@ class DynamicSchemaDictTestCase(TestCase):
         with self.assertRaises(KeyError):
             databases['schema_']
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend': 'netbox_branching.tests.test_database.PickyBackend'},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend': 'netbox_branching.tests.test_database.PickyBackend'},
+        }
+    )
     def test_alias_a_backend_owns_but_refuses_is_not_claimed(self):
         """
         The general case: a backend whose ownership test is broader than the set of aliases
@@ -204,9 +211,11 @@ class BranchAwareRouterTestCase(TestCase):
         self.assertIsNone(self.router.db_for_read(Branch))
         self.assertIsNone(self.router.db_for_write(Branch))
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'exempt_models': ['dcim.site']},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'exempt_models': ['dcim.site']},
+        }
+    )
     def test_exempt_model_routes_to_main_even_when_branch_active(self):
         """
         exempt_models is read dynamically by supports_branching() on every
@@ -226,13 +235,16 @@ class BranchAwareRouterTestCase(TestCase):
         though ObjectChange is not branchable in the supports_branching sense.
         """
         from core.models import ObjectChange
+
         self.assertIsNone(self.router.db_for_read(ObjectChange))
         self._activate(self.branch)
         self.assertEqual(self.router.db_for_read(ObjectChange), self.branch_alias)
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend': 'netbox_branching.tests.test_database.CountingBackend'},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend': 'netbox_branching.tests.test_database.CountingBackend'},
+        }
+    )
     def test_alias_is_resolved_once_per_branch_instance(self):
         """
         The router must reach the backend through Branch.connection_name, whose
@@ -270,21 +282,15 @@ class BranchAwareRouterTestCase(TestCase):
 
     def test_allow_migrate_disallows_plugin_models_in_branches(self):
         """The plugin's own tables must live in main, never in a branch schema."""
-        self.assertFalse(
-            self.router.allow_migrate('schema_branch_xxx', 'netbox_branching', 'branch')
-        )
+        self.assertFalse(self.router.allow_migrate('schema_branch_xxx', 'netbox_branching', 'branch'))
 
     def test_allow_migrate_allows_object_change(self):
         """core.ObjectChange is replicated to every branch schema."""
-        self.assertTrue(
-            self.router.allow_migrate('schema_branch_xxx', 'core', 'objectchange')
-        )
+        self.assertTrue(self.router.allow_migrate('schema_branch_xxx', 'core', 'objectchange'))
 
     def test_allow_migrate_disallows_non_branchable_models(self):
         """auth.User has no 'branching' feature, so it must stay in main only."""
-        self.assertFalse(
-            self.router.allow_migrate('schema_branch_xxx', 'auth', 'user')
-        )
+        self.assertFalse(self.router.allow_migrate('schema_branch_xxx', 'auth', 'user'))
 
     def test_allow_migrate_has_no_opinion_with_plugin_disabled(self):
         """
@@ -328,9 +334,11 @@ class BranchConnectionTrackingTestCase(TestCase):
 
         self.assertNotIn(alias, _get_tracked_branch_aliases())
 
-    @override_settings(PLUGINS_CONFIG={
-        'netbox_branching': {'backend': 'netbox_branching.tests.test_database.PickyBackend'},
-    })
+    @override_settings(
+        PLUGINS_CONFIG={
+            'netbox_branching': {'backend': 'netbox_branching.tests.test_database.PickyBackend'},
+        }
+    )
     def test_close_old_branch_connections_prunes_an_alias_which_no_longer_resolves(self):
         """
         A deprovisioned branch leaves its alias tracked in every thread which touched it

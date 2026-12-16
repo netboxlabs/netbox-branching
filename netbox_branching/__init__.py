@@ -1,5 +1,10 @@
+__author__ = 'NetBox Labs'
+__email__ = 'support@netboxlabs.com'
+__version__ = '1.2.5'
+
 from django.core.exceptions import ImproperlyConfigured
 from django.utils.module_loading import import_string
+
 from netbox.plugins import PluginConfig, get_plugin_config
 from netbox.utils import register_model_feature
 
@@ -8,24 +13,28 @@ from .utilities import supports_branching
 
 
 class AppConfig(PluginConfig):
+    """NetBox Branching configuration."""
+
     name = PLUGIN_NAME
+    label = 'netbox_branching'
     verbose_name = 'NetBox Branching'
     description = 'A git-like branching implementation for NetBox'
-    version = '1.2.0'
+    version = __version__
+    author = __author__
+    author_email = __email__
     base_url = 'branching'
+    min_version = '4.7.0'
+    max_version = '4.7.99'
+
     # Remember to update COMPATIBILITY.md when modifying the minimum/maximum supported NetBox versions.
     # NetBox 4.7 replaced django-mptt with a PostgreSQL ltree implementation and moved ltree/denorm
     # maintenance into database triggers; branch provisioning replicates those triggers, so 4.7 is required.
-    min_version = '4.7.0'
-    max_version = '4.7.99'
-    middleware = (
-        'netbox_branching.middleware.BranchMiddleware',
-    )
-    default_settings = {  # noqa: RUF012
+
+    middleware = ('netbox_branching.middleware.BranchMiddleware',)
+    default_settings = {
         # The branching backend, which implements the mechanism by which each branch's data
         # is isolated from main. Must be a dotted path to a BranchingBackend subclass.
         'backend': 'netbox_branching.backends.SchemaBranchingBackend',
-
         # Configuration for the backend named above. Its contents are the configured
         # backend's business: a backend declares its own parameters and their defaults in
         # BranchingBackend.default_config and reads them with get_config().
@@ -37,37 +46,28 @@ class AppConfig(PluginConfig):
         # default here would be indistinguishable from an operator having set the parameter
         # at the root, and check_deprecated_config() would warn on every startup.
         'backend_config': {},
-
         # The maximum number of working branches (excludes merged & archived branches)
         'max_working_branches': None,
-
         # The maximum number of branches which can be provisioned simultaneously
         'max_branches': None,
-
         # Models from other plugins which should be excluded from branching support
         'exempt_models': [],
-
         # Job timeout in seconds for long-running operations (sync, merge, revert)
         'job_timeout': 3600,
-
         # Branch action validators
         'sync_validators': [],
         'merge_validators': [],
         'migrate_validators': [],
         'revert_validators': [],
         'archive_validators': [],
-
         # Number of days before staleness at which to display a stale warning
         'stale_warning_threshold': 7,
-
         # Automatically archive branches merged more than this many days ago (via a daily job).
         # Set to an integer number of days to enable automatic archival.
         'auto_archive_days': None,
-
         # Automatically reset branches left in a transitional status (e.g. "migrating") by a
         # background job whose worker died before it could complete. Checked hourly.
         'auto_recover_stuck_branches': True,
-
         # Seconds added to `job_timeout` before a job which still reports itself as running is
         # presumed dead. Allows for clock skew and for a worker shutting down gracefully.
         'stuck_job_grace_period': 300,
@@ -89,8 +89,7 @@ class AppConfig(PluginConfig):
         backend_config = get_plugin_config('netbox_branching', 'backend_config')
         if type(backend_config) is not dict:
             raise ImproperlyConfigured(
-                "netbox_branching: 'backend_config' must be a dict of parameters for the configured "
-                "branching backend."
+                "netbox_branching: 'backend_config' must be a dict of parameters for the configured branching backend."
             )
 
         # Validate any host configuration required by the configured branching backend. This
@@ -109,9 +108,7 @@ class AppConfig(PluginConfig):
         auto_archive_days = get_plugin_config('netbox_branching', 'auto_archive_days')
         if auto_archive_days is not None:
             if type(auto_archive_days) is not int:
-                raise ImproperlyConfigured(
-                    "netbox_branching: 'auto_archive_days' must be an integer or None."
-                )
+                raise ImproperlyConfigured("netbox_branching: 'auto_archive_days' must be an integer or None.")
             if auto_archive_days < 1:
                 raise ImproperlyConfigured(
                     "netbox_branching: 'auto_archive_days' must be greater than or equal to 1 (if enabled)."
@@ -121,9 +118,7 @@ class AppConfig(PluginConfig):
         # recovery job to either fire prematurely or silently never fire at all.
         grace_period = get_plugin_config('netbox_branching', 'stuck_job_grace_period')
         if type(grace_period) is not int or grace_period < 0:
-            raise ImproperlyConfigured(
-                "netbox_branching: 'stuck_job_grace_period' must be a non-negative integer."
-            )
+            raise ImproperlyConfigured("netbox_branching: 'stuck_job_grace_period' must be a non-negative integer.")
 
         # Register cleanup handler for branch connections (#358)
         # This ensures branch connections are closed when they exceed CONN_MAX_AGE,
@@ -142,7 +137,7 @@ class AppConfig(PluginConfig):
                 try:
                     func = import_string(validator_path)
                 except ImportError:
-                    raise ImproperlyConfigured(f"Branch {action} validator not found: {validator_path}")
+                    raise ImproperlyConfigured(f'Branch {action} validator not found: {validator_path}')
                 Branch.register_preaction_check(func, action)
 
 

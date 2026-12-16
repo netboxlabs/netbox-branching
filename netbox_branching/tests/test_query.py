@@ -1,18 +1,22 @@
-from dcim.models import DeviceRole, Site
-from django.db import connections
-from django.test import TransactionTestCase
+from contextlib import suppress
 
+from django.db import connections
+from django.utils.connection import ConnectionDoesNotExist
+
+from dcim.models import DeviceRole, Site
 from netbox_branching.models import Branch
+from netbox_branching.tests.utils import FastTeardownTransactionTestCase
 from netbox_branching.utilities import activate_branch
 
 
-class QueryTestCase(TransactionTestCase):
+class QueryTestCase(FastTeardownTransactionTestCase):
     serialized_rollback = True
 
     def tearDown(self):
-        # Manually tear down the dynamic connection created for the Branch
+        # Close the branch's dynamic connection, unless deprovisioning already discarded it
         branch = Branch.objects.first()
-        connections[branch.connection_name].close()
+        with suppress(ConnectionDoesNotExist):
+            connections[branch.connection_name].close()
 
     def test_query(self):
         Site.objects.create(name='Site 1', slug='site-1')

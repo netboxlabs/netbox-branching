@@ -6,8 +6,6 @@ from collections import defaultdict
 from datetime import timedelta
 from functools import cached_property, partial
 
-from core.choices import JobStatusChoices, ObjectChangeActionChoices
-from core.models import ObjectChange as ObjectChange_
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.postgres.fields import ArrayField
@@ -18,15 +16,14 @@ from django.test import RequestFactory
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
+
+from core.choices import JobStatusChoices, ObjectChangeActionChoices
+from core.models import ObjectChange as ObjectChange_
 from netbox.config import get_config
 from netbox.context import current_request
 from netbox.models import PrimaryModel
 from netbox.models.features import JobsMixin
 from netbox.plugins import get_plugin_config
-from utilities.exceptions import AbortRequest, AbortTransaction
-from utilities.querysets import RestrictedQuerySet
-from utilities.serialization import serialize_object
-
 from netbox_branching.backends import get_branching_backend
 from netbox_branching.choices import BranchEventTypeChoices, BranchMergeStrategyChoices, BranchStatusChoices
 from netbox_branching.constants import BRANCH_ACTIONS
@@ -36,11 +33,15 @@ from netbox_branching.signals import *
 from netbox_branching.utilities import (
     BranchActionIndicator,
     ChangeSummary,
+    UniqueValueReleaser,
     activate_branch,
     get_branchable_object_types,
     is_job_abandoned,
     record_applied_change,
 )
+from utilities.exceptions import AbortRequest, AbortTransaction
+from utilities.querysets import RestrictedQuerySet
+from utilities.serialization import serialize_object
 
 from .changes import ChangeDiff, ObjectChange
 
@@ -64,17 +65,9 @@ def _serialize_for_sync(obj):
 
 
 class Branch(JobsMixin, PrimaryModel):
-    name = models.CharField(
-        verbose_name=_('name'),
-        max_length=100,
-        unique=True
-    )
+    name = models.CharField(verbose_name=_('name'), max_length=100, unique=True)
     owner = models.ForeignKey(
-        to=get_user_model(),
-        on_delete=models.SET_NULL,
-        blank=True,
-        null=True,
-        related_name='branches'
+        to=get_user_model(), on_delete=models.SET_NULL, blank=True, null=True, related_name='branches'
     )
     backend_id = models.CharField(
         max_length=255,
@@ -83,20 +76,20 @@ class Branch(JobsMixin, PrimaryModel):
         null=True,
         verbose_name=_('backend ID'),
         editable=False,
-        help_text=_('Unique identifier assigned by the branching backend during provisioning')
+        help_text=_('Unique identifier assigned by the branching backend during provisioning'),
     )
     status = models.CharField(
         verbose_name=_('status'),
         max_length=50,
         choices=BranchStatusChoices,
         default=BranchStatusChoices.NEW,
-        editable=False
+        editable=False,
     )
     provisioned = models.BooleanField(
         verbose_name=_('provisioned'),
         default=False,
         editable=False,
-        help_text=_('A live dataset backing this branch exists and can be connected to')
+        help_text=_('A live dataset backing this branch exists and can be connected to'),
     )
     applied_migrations = ArrayField(
         verbose_name=_('applied migrations'),
@@ -104,22 +97,10 @@ class Branch(JobsMixin, PrimaryModel):
         blank=True,
         default=list,
     )
-    last_sync = models.DateTimeField(
-        blank=True,
-        null=True,
-        editable=False
-    )
-    merged_time = models.DateTimeField(
-        verbose_name=_('merged time'),
-        blank=True,
-        null=True
-    )
+    last_sync = models.DateTimeField(blank=True, null=True, editable=False)
+    merged_time = models.DateTimeField(verbose_name=_('merged time'), blank=True, null=True)
     merged_by = models.ForeignKey(
-        to=get_user_model(),
-        on_delete=models.SET_NULL,
-        blank=True,
-        null=True,
-        related_name='+'
+        to=get_user_model(), on_delete=models.SET_NULL, blank=True, null=True, related_name='+'
     )
     merge_strategy = models.CharField(
         verbose_name=_('merge strategy'),
@@ -128,14 +109,14 @@ class Branch(JobsMixin, PrimaryModel):
         blank=True,
         null=True,
         default=None,
-        help_text=_('Strategy used to merge this branch')
+        help_text=_('Strategy used to merge this branch'),
     )
     connection_params = models.JSONField(
         verbose_name=_('connection parameters'),
         blank=True,
         null=True,
         editable=False,
-        help_text=_('Backend-specific parameters for connecting to this branch')
+        help_text=_('Backend-specific parameters for connecting to this branch'),
     )
 
     _preaction_validators = {
@@ -217,8 +198,8 @@ class Branch(JobsMixin, PrimaryModel):
             if total_branch_count >= max_branches:
                 raise ValidationError(
                     _(
-                        "The configured maximum number of non-archived branches ({max}) cannot be exceeded. One or "
-                        "more existing branches must be deleted before a new branch may be created."
+                        'The configured maximum number of non-archived branches ({max}) cannot be exceeded. One or '
+                        'more existing branches must be deleted before a new branch may be created.'
                     ).format(max=max_branches)
                 )
 
@@ -228,8 +209,8 @@ class Branch(JobsMixin, PrimaryModel):
             if working_branch_count >= max_working_branches:
                 raise ValidationError(
                     _(
-                        "The configured maximum number of working branches ({max}) cannot be exceeded. One or more "
-                        "working branches must be merged or archived before a new branch may be created."
+                        'The configured maximum number of working branches ({max}) cannot be exceeded. One or more '
+                        'working branches must be merged or archived before a new branch may be created.'
                     ).format(max=max_working_branches)
                 )
 
@@ -239,8 +220,14 @@ class Branch(JobsMixin, PrimaryModel):
     # Fields owned by background jobs and by the branching backend; excluded from save() by default to
     # avoid clobbering.
     LIFECYCLE_FIELDS = (
-        'status', 'provisioned', 'last_sync', 'merged_time', 'merged_by', 'applied_migrations',
-        'backend_id', 'connection_params',
+        'status',
+        'provisioned',
+        'last_sync',
+        'merged_time',
+        'merged_by',
+        'applied_migrations',
+        'backend_id',
+        'connection_params',
     )
 
     def save(self, provision=True, update_merge_sync_fields=False, *args, **kwargs):
@@ -255,14 +242,11 @@ class Branch(JobsMixin, PrimaryModel):
         from netbox_branching.jobs import ProvisionBranchJob
 
         _provision = provision and self.pk is None
-        _shield_lifecycle = (
-            self.pk and not update_merge_sync_fields and 'update_fields' not in kwargs
-        )
+        _shield_lifecycle = self.pk and not update_merge_sync_fields and 'update_fields' not in kwargs
 
         if _shield_lifecycle:
             kwargs['update_fields'] = [
-                f.name for f in self._meta.concrete_fields
-                if f.name not in self.LIFECYCLE_FIELDS and not f.primary_key
+                f.name for f in self._meta.concrete_fields if f.name not in self.LIFECYCLE_FIELDS and not f.primary_key
             ]
 
         super().save(*args, **kwargs)
@@ -274,22 +258,31 @@ class Branch(JobsMixin, PrimaryModel):
         if _provision:
             # Enqueue a background job to provision the Branch
             request = current_request.get()
-            ProvisionBranchJob.enqueue(
-                instance=self,
-                user=request.user if request else None
-            )
+            ProvisionBranchJob.enqueue(instance=self, user=request.user if request else None)
 
     def delete(self, *args, **kwargs):
         if active_branch.get() == self:
-            raise AbortRequest(_("The active branch cannot be deleted."))
+            raise AbortRequest(_('The active branch cannot be deleted.'))
 
+        pk = self.pk
         result = super().delete(*args, **kwargs)
 
         # Destroy the branch's dataset only once the row's deletion has been committed. A
         # failure is logged rather than raised, so it cannot skip other branches' cleanup.
-        transaction.on_commit(self.deprovision, robust=True)
+        transaction.on_commit(partial(self._deprovision_deleted, pk), robust=True)
 
         return result
+
+    def _deprovision_deleted(self, pk):
+        """
+        Deprovision a branch whose row has been deleted. The pk is restored for the duration,
+        since post_deprovision receivers (such as the event rule handler) serialize the branch.
+        """
+        self.pk = pk
+        try:
+            self.deprovision()
+        finally:
+            self.pk = None
 
     def set_backend_id(self, backend_id):
         """
@@ -304,8 +297,7 @@ class Branch(JobsMixin, PrimaryModel):
         """
         if self.backend_id and self.backend_id != backend_id:
             raise ValueError(
-                f"Branch {self} already has a backend ID ({self.backend_id}); a branch's "
-                f"backend ID cannot be changed."
+                f"Branch {self} already has a backend ID ({self.backend_id}); a branch's backend ID cannot be changed."
             )
 
         self.backend_id = backend_id
@@ -326,7 +318,7 @@ class Branch(JobsMixin, PrimaryModel):
         Register a validator to run before a specific branch action (i.e. sync or merge).
         """
         if action not in BRANCH_ACTIONS:
-            raise ValueError(f"Invalid branch action: {action}")
+            raise ValueError(f'Invalid branch action: {action}')
         cls._preaction_validators[action].add(func)
 
     def get_changes(self):
@@ -351,11 +343,10 @@ class Branch(JobsMixin, PrimaryModel):
         # upon provisioning. Defaults to the branch creation time.
         last_sync = self.last_sync or self.created
         if self.status == BranchStatusChoices.READY:
-            return ObjectChange.objects.using(DEFAULT_DB_ALIAS).exclude(
-                application__branch=self
-            ).filter(
-                changed_object_type__in=get_branchable_object_types(),
-                time__gt=last_sync
+            return (
+                ObjectChange.objects.using(DEFAULT_DB_ALIAS)
+                .exclude(application__branch=self)
+                .filter(changed_object_type__in=get_branchable_object_types(), time__gt=last_sync)
             )
         return ObjectChange.objects.none()
 
@@ -372,9 +363,7 @@ class Branch(JobsMixin, PrimaryModel):
         Return a queryset of all merged ObjectChange records for the Branch.
         """
         if self.status in (BranchStatusChoices.MERGED, BranchStatusChoices.ARCHIVED):
-            return ObjectChange.objects.using(DEFAULT_DB_ALIAS).filter(
-                application__branch=self
-            )
+            return ObjectChange.objects.using(DEFAULT_DB_ALIAS).filter(application__branch=self)
         return ObjectChange.objects.none()
 
     def get_event_history(self):
@@ -382,11 +371,7 @@ class Branch(JobsMixin, PrimaryModel):
         last_time = timezone.now()
         for event in self.events.all():
             if change_count := self.get_changes().filter(time__gte=event.time, time__lt=last_time).count():
-                summary = ChangeSummary(
-                    start=event.time,
-                    end=last_time,
-                    count=change_count
-                )
+                summary = ChangeSummary(start=event.time, end=last_time, count=change_count)
                 history.append(summary)
             history.append(event)
             last_time = event.time
@@ -455,7 +440,7 @@ class Branch(JobsMixin, PrimaryModel):
                 module = importlib.import_module(f'{app_label}.migrations.{name}')
             except ModuleNotFoundError:
                 logger = logging.getLogger('netbox_branching.branch')
-                logger.warning(f"Failed to load module for migration {migration}; skipping.")
+                logger.warning(f'Failed to load module for migration {migration}; skipping.')
                 continue
 
             for object_type, migrator in getattr(module, 'objectchange_migrators', {}).items():
@@ -472,7 +457,7 @@ class Branch(JobsMixin, PrimaryModel):
         action. Return False if any fail; otherwise return True.
         """
         if action not in BRANCH_ACTIONS:
-            raise Exception(f"Unrecognized branch action: {action}")
+            raise Exception(f'Unrecognized branch action: {action}')
 
         # Run any pre-action validators
         for func in self._preaction_validators[action]:
@@ -612,7 +597,7 @@ class Branch(JobsMixin, PrimaryModel):
         new_status = BranchStatusChoices.RECOVERY_STATUS[interrupted_status]
         logger.warning(
             f"Recovering branch {self} from status '{interrupted_status}': resetting to '{new_status}' "
-            f"(requested by {user or 'system'})"
+            f'(requested by {user or "system"})'
         )
 
         # Claim the reset before acting on it. The conditional update succeeds for exactly one
@@ -622,7 +607,7 @@ class Branch(JobsMixin, PrimaryModel):
         claimed = Branch.objects.filter(pk=self.pk, status=interrupted_status).update(status=new_status)
         self.status = new_status
         if not claimed:
-            logger.info(f"Branch {self} was already recovered by another caller; nothing further to do")
+            logger.info(f'Branch {self} was already recovered by another caller; nothing further to do')
             return new_status
 
         # Terminate the orphaned job record so it no longer reports itself as running. Jobs which
@@ -630,10 +615,12 @@ class Branch(JobsMixin, PrimaryModel):
         if job is not None and job.status not in JobStatusChoices.TERMINAL_STATE_CHOICES:
             job.terminate(
                 status=JobStatusChoices.STATUS_FAILED,
-                error=str(_(
-                    "The job did not complete. Its worker is no longer running; the branch has been "
-                    "reset to '{status}'."
-                )).format(status=new_status)
+                error=str(
+                    _(
+                        'The job did not complete. Its worker is no longer running; the branch has been '
+                        "reset to '{status}'."
+                    )
+                ).format(status=new_status),
             )
 
         # Pick the interrupted operation back up rather than leaving the operator to re-initiate it
@@ -641,7 +628,7 @@ class Branch(JobsMixin, PrimaryModel):
         # for why merges, reverts and provisioning are not.
         if retry and interrupted_status in BranchStatusChoices.RECOVERY_RETRYABLE:
             job_class = get_job_class_for_status(interrupted_status)
-            logger.info(f"Re-enqueueing {job_class.Meta.name} for branch {self}")
+            logger.info(f'Re-enqueueing {job_class.Meta.name} for branch {self}')
             job_class.enqueue(instance=self, user=user)
 
         return new_status
@@ -682,6 +669,7 @@ class Branch(JobsMixin, PrimaryModel):
         try:
             before = model_class.objects.using(self.connection_name).get(pk=object_id)
             prechange_data = _serialize_for_sync(before)
+            prechange_data.update(change.released_values or {})
         except model_class.DoesNotExist:
             # Branch already removed the object; let apply() handle it via skip_missing
             change.apply(self, using=self.connection_name, logger=logger, skip_missing=True)
@@ -700,10 +688,17 @@ class Branch(JobsMixin, PrimaryModel):
             return
         postchange_data = _serialize_for_sync(after)
 
+        # main_postchange_data is main's own state at this change, which becomes the
+        # object's new conflict baseline once the sync commits (see
+        # _advance_sync_baselines). Like postchange_data it is overwritten on each
+        # hit, so the last change replayed wins -- that is main's state at sync time.
+        main_postchange_data = change.postchange_data_clean or None
+
         if key in sync_buffer:
             # Consolidate: preserve the original prechange, overwrite postchange.
             entry = sync_buffer[key]
             entry['postchange_data'] = postchange_data
+            entry['main_postchange_data'] = main_postchange_data
             entry['object_repr'] = str(after)
             if change.user_name and change.user_name not in entry['user_names']:
                 entry['user_names'].append(change.user_name)
@@ -715,6 +710,7 @@ class Branch(JobsMixin, PrimaryModel):
                 'object_repr': str(after),
                 'prechange_data': prechange_data,
                 'postchange_data': postchange_data,
+                'main_postchange_data': main_postchange_data,
                 'user_names': [change.user_name] if change.user_name else [],
             }
 
@@ -743,9 +739,7 @@ class Branch(JobsMixin, PrimaryModel):
                 continue
 
             originals = ', '.join(entry['user_names']) or 'system'
-            sync_message = (
-                f'Synced from main (originally by {originals})'
-            )[:message_max_length]
+            sync_message = (f'Synced from main (originally by {originals})')[:message_max_length]
 
             ObjectChange_.objects.using(self.connection_name).create(
                 action=ObjectChangeActionChoices.ACTION_UPDATE,
@@ -764,6 +758,56 @@ class Branch(JobsMixin, PrimaryModel):
                 f'{entry["object_repr"]} (supersedes prior branch change on conflicting fields)'
             )
 
+    def _advance_sync_baselines(self, sync_buffer, logger):
+        """
+        Move the conflict baseline of each synced object to main's state at sync time (#640).
+
+        ``ChangeDiff.original`` is the common ancestor ``_update_conflicts()`` compares
+        against, and it is otherwise written only once -- when the branch first changes
+        the object. Leaving it behind means a change the branch has already absorbed by
+        syncing keeps reading as divergence, so any later branch edit to that field is
+        reported as a conflict for the life of the branch.
+
+        Only objects in ``sync_buffer`` are advanced: an object whose change from main
+        could not be applied (e.g. one the branch has deleted) is never buffered, and
+        moving its baseline would hide a real conflict.
+        """
+        if not sync_buffer:
+            return
+
+        # Fetch every relevant ChangeDiff in one query rather than one per buffered
+        # object. The paired __in filters form a cross product, so this can return
+        # diffs for pairs not in the buffer; they are simply never looked up. The
+        # over-fetch is bounded by the branch's own ChangeDiff count.
+        diffs = {}
+        for diff in ChangeDiff.objects.filter(
+            branch=self,
+            object_type_id__in={key[0] for key in sync_buffer},
+            object_id__in={key[1] for key in sync_buffer},
+        ):
+            # setdefault preserves the "most recently updated wins" semantics of the
+            # per-object .first() this replaced (ChangeDiff orders by -last_updated).
+            diffs.setdefault((diff.object_type_id, diff.object_id), diff)
+
+        for key, entry in sync_buffer.items():
+            if not (baseline := entry['main_postchange_data']):
+                continue
+            diff = diffs.get(key)
+            if diff is None or diff.action != ObjectChangeActionChoices.ACTION_UPDATE or diff.original is None:
+                # A CREATE diff has no baseline, and a branch DELETE against a main update
+                # is a genuine conflict that must survive the sync.
+                continue
+            diff.original = baseline
+            # 'conflicts' is listed because ChangeDiff.save() recomputes it from the new
+            # baseline; without it in update_fields the recomputed value would not be
+            # written. object_repr is excluded because save() would recompute it from the
+            # GenericForeignKey, which resolves against the branch schema here.
+            diff.save(update_fields=('original', 'conflicts', 'last_updated'))
+            logger.debug(
+                f'Advanced conflict baseline for {entry["model_class"]._meta.verbose_name} '
+                f"{entry['object_repr']} to main's synced state"
+            )
+
     def _handle_sync_delete(self, change, branchable_models, user, logger, request_id=None):
         """
         Apply a DELETE change to the branch schema and record ObjectChange entries for any
@@ -779,7 +823,9 @@ class Branch(JobsMixin, PrimaryModel):
         primary_pk = change.changed_object_id
 
         def _capture_cascade(
-            sender, instance, using,
+            sender,
+            instance,
+            using,
             _conn=self.connection_name,
             _primary_model=primary_model,
             _primary_pk=primary_pk,
@@ -795,9 +841,7 @@ class Branch(JobsMixin, PrimaryModel):
                 return
             if not sender.objects.using(DEFAULT_DB_ALIAS).filter(pk=instance.pk).exists():
                 prechange_data = (
-                    instance.serialize_object()
-                    if hasattr(instance, 'serialize_object')
-                    else serialize_object(instance)
+                    instance.serialize_object() if hasattr(instance, 'serialize_object') else serialize_object(instance)
                 )
                 # Capture pk, repr, and model as values now — Django sets instance.pk = None
                 # after deletion, so reading them from the instance later would give wrong results.
@@ -839,26 +883,31 @@ class Branch(JobsMixin, PrimaryModel):
         logger.info(f'Syncing branch {self}')
 
         if self.status != BranchStatusChoices.READY:
-            raise Exception(f"Branch {self} is not ready to sync")
+            raise Exception(f'Branch {self} is not ready to sync')
         if self.is_stale:
-            raise Exception(f"Branch {self} is stale and can no longer be synced")
+            raise Exception(f'Branch {self} is stale and can no longer be synced')
         if commit and not self.can_sync:
-            raise Exception("Syncing this branch is not permitted.")
+            raise Exception('Syncing this branch is not permitted.')
         if not self.provisioned:
-            raise Exception(f"Branch {self} has no dataset provisioned")
+            raise Exception(f'Branch {self} has no dataset provisioned')
 
         # Emit pre-sync signal
         pre_sync.send(sender=self.__class__, branch=self, user=user)
 
+        # Watermark the sync where the change set is read: get_unsynced_changes() filters on
+        # time__gt=last_sync, so storing the completion time would skip anything main committed
+        # while this sync was running.
+        sync_started = timezone.now()
+
         # Retrieve unsynced changes before we update the Branch's status
         if changes := self.get_unsynced_changes().order_by('time'):
-            logger.info(f"Found {len(changes)} changes to sync")
+            logger.info(f'Found {len(changes)} changes to sync')
         else:
-            logger.info("No changes found; aborting.")
+            logger.info('No changes found; aborting.')
             return
 
         # Update Branch status
-        logger.debug(f"Setting branch status to {BranchStatusChoices.SYNCING}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.SYNCING}')
         Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.SYNCING)
 
         # Generate a request ID for correlating ObjectChange records from this sync
@@ -892,8 +941,10 @@ class Branch(JobsMixin, PrimaryModel):
                 # multiple main updates to the same object collapse to one entry.
                 sync_buffer = {}
 
-                # Apply each change from the main schema
-                for change in changes:
+                # Apply each change from the main schema, freeing unique values handed between objects per request
+                changes = list(changes)
+                releaser = UniqueValueReleaser(changes, per_request=True)
+                for index, change in enumerate(changes):
                     model_class = change.changed_object_type.model_class()
                     models.add(model_class)
                     if change.action == ObjectChangeActionChoices.ACTION_DELETE:
@@ -902,15 +953,18 @@ class Branch(JobsMixin, PrimaryModel):
                         )
                         models.update(cascade_models)
                         # A buffered synthetic UPDATE is invalidated by a later DELETE.
-                        sync_buffer.pop(
-                            (change.changed_object_type_id, change.changed_object_id), None
-                        )
+                        sync_buffer.pop((change.changed_object_type_id, change.changed_object_id), None)
                     else:
+                        releaser.release(index, change, self.connection_name, logger)
                         self._apply_sync_update(change, logger, touched_object_keys, sync_buffer)
 
                 # Flush buffered synthetic ObjectChanges. This is where
                 # record_change_diff actually fires and writes to the default DB.
                 self._flush_sync_buffer(sync_buffer, user, request_id, logger)
+
+                # Now that the branch holds main's changes, move each affected object's
+                # conflict baseline forward to match (#640).
+                self._advance_sync_baselines(sync_buffer, logger)
 
                 if not commit:
                     raise AbortTransaction()
@@ -927,13 +981,13 @@ class Branch(JobsMixin, PrimaryModel):
             raise
 
         # Record the branch's last_synced time & update its status
-        logger.debug(f"Setting branch status to {BranchStatusChoices.READY}")
-        self.last_sync = timezone.now()
+        logger.debug(f'Setting branch status to {BranchStatusChoices.READY}')
+        self.last_sync = sync_started
         self.status = BranchStatusChoices.READY
         self.save(update_merge_sync_fields=True)
 
         # Record a branch event for the sync
-        logger.debug(f"Recording branch event: {BranchEventTypeChoices.SYNCED}")
+        logger.debug(f'Recording branch event: {BranchEventTypeChoices.SYNCED}')
         BranchEvent.objects.create(branch=self, user=user, type=BranchEventTypeChoices.SYNCED)
 
         # Emit post-sync signal
@@ -951,15 +1005,15 @@ class Branch(JobsMixin, PrimaryModel):
         logger.info(f'Migrating branch {self}')
 
         if not self.provisioned:
-            raise Exception(f"Branch {self} has no dataset provisioned")
+            raise Exception(f'Branch {self} has no dataset provisioned')
 
         def migration_progress_callback(action, migration=None, fake=False):
-            if action == "apply_start":
+            if action == 'apply_start':
                 if fake:
-                    logger.debug(f"Faking migration {migration} (no branchable models affected)")
+                    logger.debug(f'Faking migration {migration} (no branchable models affected)')
                 else:
-                    logger.info(f"Applying migration {migration}")
-            elif action == "apply_success" and migration is not None:
+                    logger.info(f'Applying migration {migration}')
+            elif action == 'apply_success' and migration is not None:
                 self.applied_migrations.append(migration)
                 # Persist after each migration rather than only at the end. A migration is applied
                 # in its own transaction, so one which has succeeded stays applied even if the job
@@ -971,7 +1025,7 @@ class Branch(JobsMixin, PrimaryModel):
         pre_migrate.send(sender=self.__class__, branch=self, user=user)
 
         # Set Branch status
-        logger.debug(f"Setting branch status to {BranchStatusChoices.MIGRATING}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.MIGRATING}')
         Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.MIGRATING)
 
         # Generate migration plan & apply any migrations
@@ -987,12 +1041,12 @@ class Branch(JobsMixin, PrimaryModel):
             raise
 
         # Reset Branch status to ready
-        logger.debug(f"Setting branch status to {BranchStatusChoices.READY}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.READY}')
         self.status = BranchStatusChoices.READY
         self.save(update_merge_sync_fields=True)
 
         # Record a branch event for the migration
-        logger.debug(f"Recording branch event: {BranchEventTypeChoices.MIGRATED}")
+        logger.debug(f'Recording branch event: {BranchEventTypeChoices.MIGRATED}')
         BranchEvent.objects.create(branch=self, user=user, type=BranchEventTypeChoices.MIGRATED)
 
         # Emit post-migration signal
@@ -1011,24 +1065,24 @@ class Branch(JobsMixin, PrimaryModel):
         logger.info(f'Merging branch {self}')
 
         if self.status != BranchStatusChoices.READY:
-            raise Exception(f"Branch {self} is not ready to merge")
+            raise Exception(f'Branch {self} is not ready to merge')
         if commit and not self.can_merge:
-            raise Exception("Merging this branch is not permitted.")
+            raise Exception('Merging this branch is not permitted.')
         if not self.provisioned:
-            raise Exception(f"Branch {self} has no dataset provisioned")
+            raise Exception(f'Branch {self} has no dataset provisioned')
 
         # Emit pre-merge signal
         pre_merge.send(sender=self.__class__, branch=self, user=user)
 
         # Retrieve staged changes before we update the Branch's status
         if changes := self.get_unmerged_changes().order_by('time'):
-            logger.info(f"Found {len(changes)} changes to merge")
+            logger.info(f'Found {len(changes)} changes to merge')
         else:
-            logger.info("No changes found; aborting.")
+            logger.info('No changes found; aborting.')
             return
 
         # Update Branch status
-        logger.debug(f"Setting branch status to {BranchStatusChoices.MERGING}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.MERGING}')
         Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.MERGING)
 
         # Create a dummy request for the event_tracking() context manager
@@ -1042,7 +1096,7 @@ class Branch(JobsMixin, PrimaryModel):
             with transaction.atomic():
                 # Get and execute the appropriate merge strategy
                 strategy_class = get_merge_strategy(self.merge_strategy)
-                logger.debug(f"Merging using {self.merge_strategy} strategy")
+                logger.debug(f'Merging using {self.merge_strategy} strategy')
                 strategy_class().merge(self, changes, request, logger, user)
 
                 if not commit:
@@ -1051,29 +1105,27 @@ class Branch(JobsMixin, PrimaryModel):
         except Exception as e:
             if err_message := str(e):
                 logger.error(err_message)
-            # Disconnect signal receiver & restore original branch status
-            post_save.disconnect(handler, sender=ObjectChange_)
+            # Restore original branch status
             Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.READY)
             raise
+        finally:
+            post_save.disconnect(handler, sender=ObjectChange_)
 
         # Update the Branch's status to "merged"
-        logger.debug(f"Setting branch status to {BranchStatusChoices.MERGED}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.MERGED}')
         self.status = BranchStatusChoices.MERGED
         self.merged_time = timezone.now()
         self.merged_by = user
         self.save(update_merge_sync_fields=True)
 
         # Record a branch event for the merge
-        logger.debug(f"Recording branch event: {BranchEventTypeChoices.MERGED}")
+        logger.debug(f'Recording branch event: {BranchEventTypeChoices.MERGED}')
         BranchEvent.objects.create(branch=self, user=user, type=BranchEventTypeChoices.MERGED)
 
         # Emit post-merge signal
         post_merge.send(sender=self.__class__, branch=self, user=user)
 
         logger.info('Merging completed')
-
-        # Disconnect the signal receiver
-        post_save.disconnect(handler, sender=ObjectChange_)
 
     merge.alters_data = True
 
@@ -1086,11 +1138,11 @@ class Branch(JobsMixin, PrimaryModel):
         logger.info(f'Reverting branch {self}')
 
         if not self.merged:
-            raise Exception("Only merged branches can be reverted.")
+            raise Exception('Only merged branches can be reverted.')
         if commit and not self.can_revert:
-            raise Exception("Reverting this branch is not permitted.")
+            raise Exception('Reverting this branch is not permitted.')
         if not self.provisioned:
-            raise Exception(f"Branch {self} has no dataset provisioned")
+            raise Exception(f'Branch {self} has no dataset provisioned')
 
         # Emit pre-revert signal
         pre_revert.send(sender=self.__class__, branch=self, user=user)
@@ -1100,13 +1152,13 @@ class Branch(JobsMixin, PrimaryModel):
 
         # Retrieve applied changes before we update the Branch's status
         if changes := self.get_changes().order_by(strategy_class.revert_changes_ordering):
-            logger.info(f"Found {len(changes)} changes to revert")
+            logger.info(f'Found {len(changes)} changes to revert')
         else:
-            logger.info("No changes found; aborting.")
+            logger.info('No changes found; aborting.')
             return
 
         # Update Branch status
-        logger.debug(f"Setting branch status to {BranchStatusChoices.REVERTING}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.REVERTING}')
         Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.REVERTING)
 
         # Create a dummy request for the event_tracking() context manager
@@ -1119,7 +1171,7 @@ class Branch(JobsMixin, PrimaryModel):
         try:
             with transaction.atomic():
                 # Execute the revert strategy
-                logger.debug(f"Reverting using {self.merge_strategy} strategy")
+                logger.debug(f'Reverting using {self.merge_strategy} strategy')
                 strategy_class().revert(self, changes, request, logger, user)
 
                 if not commit:
@@ -1128,13 +1180,14 @@ class Branch(JobsMixin, PrimaryModel):
         except Exception as e:
             if err_message := str(e):
                 logger.error(err_message)
-            # Disconnect signal receiver & restore original branch status
-            post_save.disconnect(handler, sender=ObjectChange_)
+            # Restore original branch status
             Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.MERGED)
             raise
+        finally:
+            post_save.disconnect(handler, sender=ObjectChange_)
 
         # Update the Branch's status to "ready"
-        logger.debug(f"Setting branch status to {BranchStatusChoices.READY}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.READY}')
         self.status = BranchStatusChoices.READY
         self.merged_time = None
         self.merged_by = None
@@ -1142,16 +1195,13 @@ class Branch(JobsMixin, PrimaryModel):
         self.save(update_merge_sync_fields=True)
 
         # Record a branch event for the merge
-        logger.debug(f"Recording branch event: {BranchEventTypeChoices.REVERTED}")
+        logger.debug(f'Recording branch event: {BranchEventTypeChoices.REVERTED}')
         BranchEvent.objects.create(branch=self, user=user, type=BranchEventTypeChoices.REVERTED)
 
         # Emit post-revert signal
         post_revert.send(sender=self.__class__, branch=self, user=user)
 
         logger.info('Reversion completed')
-
-        # Disconnect the signal receiver
-        post_save.disconnect(handler, sender=ObjectChange_)
 
     revert.alters_data = True
 
@@ -1181,8 +1231,8 @@ class Branch(JobsMixin, PrimaryModel):
             # there being no identifier to address it by.
             if not self.backend_id:
                 raise ImproperlyConfigured(
-                    f"{type(self.backend).__name__}.provision() returned without assigning a "
-                    f"backend ID to branch {self}."
+                    f'{type(self.backend).__name__}.provision() returned without assigning a '
+                    f'backend ID to branch {self}.'
                 )
         except Exception:
             # The backend cleans up whatever partial dataset it created, but it may already
@@ -1198,7 +1248,7 @@ class Branch(JobsMixin, PrimaryModel):
         # post-provision signal is emitted: receivers see the branch as it now is, with a
         # schema they can query, and the serialized branch attached to the resulting event
         # reports the state that the event announces.
-        logger.debug(f"Setting branch status to {BranchStatusChoices.READY}")
+        logger.debug(f'Setting branch status to {BranchStatusChoices.READY}')
         now = timezone.now()
         self.status = BranchStatusChoices.READY
         self.provisioned = True
@@ -1210,7 +1260,7 @@ class Branch(JobsMixin, PrimaryModel):
         )
 
         # Record a branch event for the provision
-        logger.debug(f"Recording branch event: {BranchEventTypeChoices.PROVISIONED}")
+        logger.debug(f'Recording branch event: {BranchEventTypeChoices.PROVISIONED}')
         BranchEvent.objects.create(branch=self, user=user, type=BranchEventTypeChoices.PROVISIONED)
 
         # Emit post-provision signal
@@ -1225,7 +1275,7 @@ class Branch(JobsMixin, PrimaryModel):
         Deprovision the Branch and set its status to "archived."
         """
         if not self.can_archive:
-            raise Exception("Archiving this branch is not permitted.")
+            raise Exception('Archiving this branch is not permitted.')
 
         with transaction.atomic():
             Branch.objects.filter(pk=self.pk).update(status=BranchStatusChoices.ARCHIVED)
@@ -1257,11 +1307,9 @@ class Branch(JobsMixin, PrimaryModel):
         self.backend.deprovision(self)
 
         # The dataset is gone; the branch must say so, even though backend_id is deliberately
-        # retained. Skipped when the row itself has already been deleted (delete() deprovisions
-        # after the row is gone), where there is nothing left to record it on.
+        # retained. Matches no row when delete() deprovisions after the row is gone.
         self.provisioned = False
-        if self.pk:
-            Branch.objects.filter(pk=self.pk).update(provisioned=False)
+        Branch.objects.filter(pk=self.pk).update(provisioned=False)
 
         # Emit post-deprovision signal
         post_deprovision.send(sender=self.__class__, branch=self)
@@ -1272,28 +1320,12 @@ class Branch(JobsMixin, PrimaryModel):
 
 
 class BranchEvent(models.Model):
-    time = models.DateTimeField(
-        auto_now_add=True,
-        editable=False
-    )
-    branch = models.ForeignKey(
-        to='netbox_branching.branch',
-        on_delete=models.CASCADE,
-        related_name='events'
-    )
+    time = models.DateTimeField(auto_now_add=True, editable=False)
+    branch = models.ForeignKey(to='netbox_branching.branch', on_delete=models.CASCADE, related_name='events')
     user = models.ForeignKey(
-        to=get_user_model(),
-        on_delete=models.SET_NULL,
-        blank=True,
-        null=True,
-        related_name='branch_events'
+        to=get_user_model(), on_delete=models.SET_NULL, blank=True, null=True, related_name='branch_events'
     )
-    type = models.CharField(
-        verbose_name=_('type'),
-        max_length=50,
-        choices=BranchEventTypeChoices,
-        editable=False
-    )
+    type = models.CharField(verbose_name=_('type'), max_length=50, choices=BranchEventTypeChoices, editable=False)
 
     objects = RestrictedQuerySet.as_manager()
 

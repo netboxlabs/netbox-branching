@@ -1,54 +1,69 @@
 """
 Tests for Branch merge functionality with common base class and iterative merge strategy.
 """
-import unittest
+
+import hashlib
 import unittest.mock
 import uuid
+from datetime import timedelta
 
+from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ValidationError
+from django.db import connections
+from django.test import RequestFactory, SimpleTestCase
+from django.urls import reverse
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from core.models import DataFile, DataSource, ObjectChange
+from dcim.choices import CableProfileChoices, DeviceFaceChoices, SubdeviceRoleChoices
 from dcim.models import (
     Cable,
     CablePath,
     Device,
+    DeviceBay,
     DeviceRole,
     DeviceType,
     FrontPort,
     Interface,
+    InterfaceTemplate,
+    Location,
+    MACAddress,
     Manufacturer,
     ModuleBay,
     ModuleBayTemplate,
     PortMapping,
+    Rack,
     RearPort,
     Region,
     Site,
     VirtualChassis,
 )
-from django.contrib.auth import get_user_model
-from django.contrib.contenttypes.models import ContentType
-from django.db import connections
-from django.test import RequestFactory, SimpleTestCase, TransactionTestCase
-from django.urls import reverse
 from extras.choices import CustomFieldTypeChoices
-from extras.models import CustomField, Tag
+from extras.models import ConfigTemplate, CustomField, Tag
 from netbox.context_managers import event_tracking
-from utilities.exceptions import AbortTransaction
-
 from netbox_branching.choices import BranchMergeStrategyChoices, BranchStatusChoices
+from netbox_branching.error_report import build_error_report, get_entry_message, get_merge_recommendations
 from netbox_branching.models import Branch, ChangeDiff
-from netbox_branching.tests.utils import provision_branch
+from netbox_branching.tests.utils import CableTestMixin, FastTeardownTransactionTestCase, provision_branch
 from netbox_branching.utilities import DELETED, _deep_merge_dict, _strip_deleted, activate_branch, diff_for_merge
+from utilities.exceptions import AbortTransaction
+from wireless.models import WirelessLink
 
 User = get_user_model()
 
 
-class BaseMergeTests:
+class BaseMergeTests(CableTestMixin):
     """
     Mixin with common merge tests for all merge strategies.
 
-    Subclasses should inherit from both this mixin and TransactionTestCase, and must
+    Subclasses should inherit from both this mixin and FastTeardownTransactionTestCase,
+    and must
     define a MERGE_STRATEGY class attribute using BranchMergeStrategyChoices.
 
     Example:
-        class IterativeMergeTestCase(BaseMergeTests, TransactionTestCase):
+        class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
             MERGE_STRATEGY = BranchMergeStrategyChoices.ITERATIVE
     """
 
@@ -69,9 +84,7 @@ class BaseMergeTests:
         with event_tracking(request):
             self.manufacturer = Manufacturer.objects.create(name='Manufacturer 1', slug='manufacturer-1')
             self.device_type = DeviceType.objects.create(
-                manufacturer=self.manufacturer,
-                model='Device Type 1',
-                slug='device-type-1'
+                manufacturer=self.manufacturer, model='Device Type 1', slug='device-type-1'
             )
             self.device_role = DeviceRole.objects.create(name='Device Role 1', slug='device-role-1')
 
@@ -100,10 +113,11 @@ class BaseMergeTests:
             QuerySet of changes
         """
         content_type = ContentType.objects.get_for_model(model)
-        changes = branch.get_unmerged_changes().filter(
-            changed_object_type=content_type,
-            changed_object_id=object_id
-        ).order_by('time')
+        changes = (
+            branch.get_unmerged_changes()
+            .filter(changed_object_type=content_type, changed_object_id=object_id)
+            .order_by('time')
+        )
         self.assertEqual(changes.count(), expected_count)
 
         if expected_actions:
@@ -258,9 +272,7 @@ class BaseMergeTests:
         deep merge drops it, so main matches the branch's intended JSON exactly.
         """
         site_ct = ContentType.objects.get_for_model(Site)
-        jsoncf = CustomField.objects.create(
-            name='jsoncf', type=CustomFieldTypeChoices.TYPE_JSON, required=False
-        )
+        jsoncf = CustomField.objects.create(name='jsoncf', type=CustomFieldTypeChoices.TYPE_JSON, required=False)
         jsoncf.object_types.set([site_ct])
 
         request = RequestFactory().get(reverse('home'))
@@ -297,6 +309,82 @@ class BaseMergeTests:
 
         site = Site.objects.get(id=site_id)
         self.assertEqual(site.custom_field_data['jsoncf'], original)
+
+    def test_merge_and_revert_round_tripped_field(self):
+        """
+        A field the branch changed and changed back is still written on merge and on revert, overwriting
+        what main set in the meantime: both strategies replay what the branch did, not only its net effect.
+        Squash does this by remembering the fields each collapsed UPDATE touched. Refs: #688
+        """
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1', description='original')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            for description in ('branch', 'original'):
+                site = Site.objects.get(pk=site.pk)
+                site.snapshot()
+                site.description = description
+                site.save()
+
+        with event_tracking(request):
+            site = Site.objects.get(pk=site.pk)
+            site.snapshot()
+            site.description = 'main before merge'
+            site.save()
+
+        branch.merge(user=self.user, commit=True)
+        self.assertEqual(Site.objects.get(pk=site.pk).description, 'original')
+
+        with event_tracking(request):
+            site = Site.objects.get(pk=site.pk)
+            site.snapshot()
+            site.description = 'main after merge'
+            site.save()
+
+        branch.refresh_from_db()
+        branch.revert(user=self.user, commit=True)
+        self.assertEqual(Site.objects.get(pk=site.pk).description, 'original')
+
+    def test_merge_round_tripped_json_key_keeps_main_sibling(self):
+        """
+        A JSON field the branch changed and changed back is merged key by key, so a sibling key that
+        main changed in the meantime survives. Refs: #688
+        """
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            device = Device.objects.create(
+                name='Device 1',
+                device_type=self.device_type,
+                role=self.device_role,
+                site=site,
+                local_context_data={'a': '1', 'b': '1'},
+            )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            for value in ('2', '1'):
+                device = Device.objects.get(pk=device.pk)
+                device.snapshot()
+                device.local_context_data = {'a': value, 'b': '1'}
+                device.save()
+
+        with event_tracking(request):
+            device = Device.objects.get(pk=device.pk)
+            device.snapshot()
+            device.local_context_data = {'a': '1', 'b': '2'}
+            device.save()
+
+        branch.merge(user=self.user, commit=True)
+        self.assertEqual(Device.objects.get(pk=device.pk).local_context_data, {'a': '1', 'b': '2'})
 
     def test_merge_removes_deleted_local_context_key(self):
         """
@@ -431,19 +519,12 @@ class BaseMergeTests:
         # Create device with interface in main
         site = Site.objects.create(name='Site 1', slug='site-1')
         device_a = Device.objects.create(
-            name='Device A',
-            site=site,
-            device_type=self.device_type,
-            role=self.device_role
+            name='Device A', site=site, device_type=self.device_type, role=self.device_role
         )
         device_a_id = device_a.id
         device_a_name = device_a.name
 
-        interface_a = Interface.objects.create(
-            device=device_a,
-            name='eth0',
-            type='1000base-t'
-        )
+        interface_a = Interface.objects.create(device=device_a, name='eth0', type='1000base-t')
         interface_a_id = interface_a.id
         interface_a_name = interface_a.name
 
@@ -461,16 +542,12 @@ class BaseMergeTests:
                 name='Device B',
                 site=Site.objects.first(),
                 device_type=DeviceType.objects.first(),
-                role=DeviceRole.objects.first()
+                role=DeviceRole.objects.first(),
             )
             device_b_id = device_b.id
 
             # Create interface on new device
-            interface_b = Interface.objects.create(
-                device=device_b,
-                name='eth0',
-                type='1000base-t'
-            )
+            interface_b = Interface.objects.create(device=device_b, name='eth0', type='1000base-t')
             interface_b_id = interface_b.id
 
             # Delete old device (cascade deletes interface_a)
@@ -543,6 +620,69 @@ class BaseMergeTests:
         # Verify revert deleted the created object
         self.assertFalse(Site.objects.filter(id=site_id).exists())
 
+    def _edit_description(self, branch, model, pk, description):
+        """Edit an object in its own request, re-fetching it so the snapshot carries the current counter values."""
+        with activate_branch(branch), event_tracking(self._make_request()):
+            obj = model.objects.get(pk=pk)
+            obj.snapshot()
+            obj.description = description
+            obj.save()
+
+    def _add_interface_template(self, branch, device_type, name):
+        with activate_branch(branch), event_tracking(self._make_request()):
+            InterfaceTemplate.objects.create(device_type_id=device_type.pk, name=name, type='1000base-t')
+
+    def test_merge_counter_cache_create_then_update(self):
+        """Counter cache fields are recomputed in main, not copied from a later update's snapshot."""
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            device_type = DeviceType.objects.create(manufacturer=self.manufacturer, model='DT2', slug='dt2')
+        self._add_interface_template(branch, device_type, 'eth0')
+        self._edit_description(branch, DeviceType, device_type.pk, 'Updated')
+
+        branch.merge(user=self.user, commit=True)
+
+        device_type = DeviceType.objects.get(pk=device_type.pk)
+        self.assertEqual(device_type.description, 'Updated')
+        self.assertEqual(device_type.interface_template_count, 1)
+
+        branch.revert(user=self.user, commit=True)
+        self.assertFalse(DeviceType.objects.filter(pk=device_type.pk).exists())
+
+    def test_merge_counter_cache_update_existing_object(self):
+        """An update straddling a counter change doesn't write the counter on top of the replayed children."""
+        branch = self._create_and_provision_branch()
+        self._edit_description(branch, DeviceType, self.device_type.pk, 'First')
+        self._add_interface_template(branch, self.device_type, 'eth0')
+        self._edit_description(branch, DeviceType, self.device_type.pk, 'Second')
+
+        branch.merge(user=self.user, commit=True)
+        device_type = DeviceType.objects.get(pk=self.device_type.pk)
+        self.assertEqual(device_type.description, 'Second')
+        self.assertEqual(device_type.interface_template_count, 1)
+
+        branch.revert(user=self.user, commit=True)
+        device_type = DeviceType.objects.get(pk=self.device_type.pk)
+        self.assertEqual(device_type.description, '')
+        self.assertEqual(device_type.interface_template_count, 0)
+
+    def test_revert_counter_cache_restored_object(self):
+        """Restoring a deleted object doesn't keep the counter its restored children add back."""
+        with event_tracking(self._make_request()):
+            device_type = DeviceType.objects.create(manufacturer=self.manufacturer, model='DT2', slug='dt2')
+            InterfaceTemplate.objects.create(device_type=device_type, name='eth0', type='1000base-t')
+        self.assertEqual(DeviceType.objects.get(pk=device_type.pk).interface_template_count, 1)
+
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            DeviceType.objects.get(pk=device_type.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+        self.assertFalse(DeviceType.objects.filter(pk=device_type.pk).exists())
+
+        branch.revert(user=self.user, commit=True)
+        self.assertEqual(DeviceType.objects.get(pk=device_type.pk).interface_template_count, 1)
+
     def test_merge_complex_dependency_chain(self):
         """
         Test complex scenario with multiple creates, updates, and deletes with merge and revert.
@@ -552,10 +692,7 @@ class BaseMergeTests:
         # Create initial devices in main
         site = Site.objects.create(name='Site 1', slug='site-1')
         device_a = Device.objects.create(
-            name='Device A',
-            site=site,
-            device_type=self.device_type,
-            role=self.device_role
+            name='Device A', site=site, device_type=self.device_type, role=self.device_role
         )
         device_a_id = device_a.id
         device_a_name = device_a.name
@@ -575,7 +712,7 @@ class BaseMergeTests:
                 name='Device B',
                 site=Site.objects.first(),
                 device_type=DeviceType.objects.first(),
-                role=DeviceRole.objects.first()
+                role=DeviceRole.objects.first(),
             )
             device_b_id = device_b.id
 
@@ -583,24 +720,16 @@ class BaseMergeTests:
                 name='Device C',
                 site=Site.objects.first(),
                 device_type=DeviceType.objects.first(),
-                role=DeviceRole.objects.first()
+                role=DeviceRole.objects.first(),
             )
             device_c_id = device_c.id
 
             # Create interface on device_b
-            interface_b1 = Interface.objects.create(
-                device=device_b,
-                name='eth0',
-                type='1000base-t'
-            )
+            interface_b1 = Interface.objects.create(device=device_b, name='eth0', type='1000base-t')
             interface_b1_id = interface_b1.id
 
             # Create another interface on device_b
-            interface_b2 = Interface.objects.create(
-                device=device_b,
-                name='eth1',
-                type='1000base-t'
-            )
+            interface_b2 = Interface.objects.create(device=device_b, name='eth1', type='1000base-t')
             interface_b2_id = interface_b2.id
 
             # Update device_b
@@ -772,11 +901,7 @@ class BaseMergeTests:
         child_a1 = Region.objects.create(name='Child A1', slug='child-a1', parent=parent_a)
         child_a1_id = child_a1.id
 
-        grandchild_a1_1 = Region.objects.create(
-            name='Grandchild A1-1',
-            slug='grandchild-a1-1',
-            parent=child_a1
-        )
+        grandchild_a1_1 = Region.objects.create(name='Grandchild A1-1', slug='grandchild-a1-1', parent=child_a1)
         grandchild_a1_1_id = grandchild_a1_1.id
 
         child_a2 = Region.objects.create(name='Child A2', slug='child-a2', parent=parent_a)
@@ -788,11 +913,7 @@ class BaseMergeTests:
         child_b1 = Region.objects.create(name='Child B1', slug='child-b1', parent=parent_b)
         child_b1_id = child_b1.id
 
-        grandchild_b1_1 = Region.objects.create(
-            name='Grandchild B1-1',
-            slug='grandchild-b1-1',
-            parent=child_b1
-        )
+        grandchild_b1_1 = Region.objects.create(name='Grandchild B1-1', slug='grandchild-b1-1', parent=child_b1)
 
         # Verify initial hierarchy levels
         self.assertEqual(root_region.level, 0)
@@ -822,16 +943,12 @@ class BaseMergeTests:
 
             # Create a deep nested structure under Child A2 (3 new levels)
             grandchild_a2_1 = Region.objects.create(
-                name='Grandchild A2-1',
-                slug='grandchild-a2-1',
-                parent=Region.objects.get(id=child_a2_id)
+                name='Grandchild A2-1', slug='grandchild-a2-1', parent=Region.objects.get(id=child_a2_id)
             )
             grandchild_a2_1_id = grandchild_a2_1.id
 
             great_grandchild = Region.objects.create(
-                name='Great-Grandchild A2-1-1',
-                slug='great-grandchild-a2-1-1',
-                parent=grandchild_a2_1
+                name='Great-Grandchild A2-1-1', slug='great-grandchild-a2-1-1', parent=grandchild_a2_1
             )
             great_grandchild_id = great_grandchild.id
 
@@ -859,11 +976,10 @@ class BaseMergeTests:
         grandchild_a1_1 = Region.objects.get(id=grandchild_a1_1_id)
         self.assertEqual(grandchild_a1_1.parent_id, child_a1_id)
         self.assertEqual(grandchild_a1_1.level, 3)
-        self.assertEqual(list(grandchild_a1_1.get_ancestors()), [
-            Region.objects.get(name='Root'),
-            Region.objects.get(id=parent_b_id),
-            child_a1
-        ])
+        self.assertEqual(
+            list(grandchild_a1_1.get_ancestors()),
+            [Region.objects.get(name='Root'), Region.objects.get(id=parent_b_id), child_a1],
+        )
 
         # Verify Parent B now has two children
         parent_b = Region.objects.get(id=parent_b_id)
@@ -884,12 +1000,15 @@ class BaseMergeTests:
         great_grandchild = Region.objects.get(id=great_grandchild_id)
         self.assertEqual(great_grandchild.level, 4)
         self.assertEqual(great_grandchild.parent_id, grandchild_a2_1_id)
-        self.assertEqual(list(great_grandchild.get_ancestors()), [
-            Region.objects.get(name='Root'),
-            Region.objects.get(id=parent_a_id),
-            Region.objects.get(id=child_a2_id),
-            grandchild_a2_1
-        ])
+        self.assertEqual(
+            list(great_grandchild.get_ancestors()),
+            [
+                Region.objects.get(name='Root'),
+                Region.objects.get(id=parent_a_id),
+                Region.objects.get(id=child_a2_id),
+                grandchild_a2_1,
+            ],
+        )
 
         # Verify Child A2's descendants
         child_a2 = Region.objects.get(id=child_a2_id)
@@ -908,11 +1027,10 @@ class BaseMergeTests:
 
         # Verify Child A1's grandchild is back under original hierarchy
         grandchild_a1_1 = Region.objects.get(id=grandchild_a1_1_id)
-        self.assertEqual(list(grandchild_a1_1.get_ancestors()), [
-            Region.objects.get(name='Root'),
-            Region.objects.get(id=parent_a_id),
-            child_a1
-        ])
+        self.assertEqual(
+            list(grandchild_a1_1.get_ancestors()),
+            [Region.objects.get(name='Root'), Region.objects.get(id=parent_a_id), child_a1],
+        )
 
         # Verify Parent A has both children again
         parent_a = Region.objects.get(id=parent_a_id)
@@ -1107,6 +1225,160 @@ class BaseMergeTests:
         site = Site.objects.get(id=site_id)
         self.assertLess(abs((site.created - original_created).total_seconds()), 0.01)
 
+    def test_revert_restore_keeps_last_updated(self):
+        """Restoring a deleted object whose change data has no last_updated (the default) must not null it. (#690)"""
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.get(pk=site.pk).delete()
+        change = self._assert_object_changes(branch, Site, site.pk, 1, ['delete']).get()
+        self.assertNotIn('last_updated', change.prechange_data)
+
+        branch.merge(user=self.user, commit=True)
+        branch.revert(user=self.user, commit=True)
+
+        restored = Site.objects.get(pk=site.pk)
+        self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
+        self.assertIsNotNone(restored.last_updated)
+
+    def test_revert_restore_uses_recorded_last_updated(self):
+        """Restoring a deleted object keeps a last_updated recorded in its change data, MPTT models included. (#690)"""
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            region = Region.objects.create(name='Region 1', slug='region-1')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.get(pk=site.pk).delete()
+            Region.objects.get(pk=region.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        # Record last_updated, as CHANGELOG_SKIP_EMPTY_CHANGES=False does
+        last_updated = timezone.now() - timedelta(days=30)
+        changes = {}
+        for obj in (site, region):
+            # revert() replays the branch's own changes
+            change = branch.get_changes().get(
+                changed_object_type=ContentType.objects.get_for_model(obj), changed_object_id=obj.pk, action='delete'
+            )
+            change.prechange_data['last_updated'] = last_updated.isoformat()
+            type(change).objects.using(branch.connection_name).filter(pk=change.pk).update(
+                prechange_data=change.prechange_data
+            )
+            changes[obj] = change
+
+        branch.revert(user=self.user, commit=True)
+
+        for obj, change in changes.items():
+            restored = type(obj).objects.get(pk=obj.pk)
+            self.assertEqual(restored.created, parse_datetime(change.prechange_data['created']))
+            self.assertEqual(restored.last_updated, last_updated)
+
+    def test_merge_create_populates_pre_save_fields(self):
+        """
+        A merged CREATE keeps the values its change data recorded, dates a missing created with the change's time and
+        last_updated with the time of the merge, and recomputes any other pre_save() field left empty. (#690)
+        """
+        branch = self._create_and_provision_branch()
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with activate_branch(branch), event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            region = Region.objects.create(name='Region 1', slug='region-1')
+            device = Device.objects.create(
+                name='Device 1', site=site, device_type=self.device_type, role=self.device_role
+            )
+            complete = Interface.objects.create(device=device, name='eth1', type='1000base-t')
+            partial = Interface.objects.create(device=device, name='eth2', type='1000base-t')
+
+        changes = {
+            obj: self._assert_object_changes(branch, type(obj), obj.pk, 1, ['create']).get()
+            for obj in (region, complete, partial)
+        }
+        for change in changes.values():
+            self.assertNotIn('last_updated', change.postchange_data)
+
+        # A CREATE whose data also lacks created and _name, as reported from production
+        data = {k: v for k, v in changes[partial].postchange_data.items() if k not in ('created', '_name')}
+        type(changes[partial]).objects.using(branch.connection_name).filter(pk=changes[partial].pk).update(
+            postchange_data=data
+        )
+
+        # A last_updated recorded in the branch must not date the row in main either
+        data = {**changes[complete].postchange_data, 'last_updated': (timezone.now() - timedelta(days=30)).isoformat()}
+        type(changes[complete]).objects.using(branch.connection_name).filter(pk=changes[complete].pk).update(
+            postchange_data=data
+        )
+
+        merge_started = timezone.now()
+        branch.merge(user=self.user, commit=True)
+
+        # Both the raw save path (Interface) and the MPTT path (Region) keep the recorded created
+        for obj in (complete, region):
+            merged = type(obj).objects.get(pk=obj.pk)
+            self.assertEqual(merged.created, parse_datetime(changes[obj].postchange_data['created']))
+            self.assertGreaterEqual(merged.last_updated, merge_started)
+        self.assertEqual(Interface.objects.get(pk=complete.pk)._name, complete._name)
+
+        merged = Interface.objects.get(pk=partial.pk)
+        self.assertEqual(merged.created, changes[partial].time)
+        self.assertGreaterEqual(merged.last_updated, merge_started)
+        self.assertEqual(merged._name, partial._name)
+
+    def test_merge_create_then_update_dates_created_from_create(self):
+        """A created missing from the change data is dated by the CREATE, not by a later update of the object."""
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        self._edit_description(branch, Site, site.pk, 'Updated')
+
+        create, update = self._assert_object_changes(branch, Site, site.pk, 2, ['create', 'update']).order_by('time')
+        changes = type(create).objects.using(branch.connection_name)
+        for change in (create, update):
+            data = {k: v for k, v in change.postchange_data.items() if k != 'created'}
+            changes.filter(pk=change.pk).update(postchange_data=data)
+        changes.filter(pk=update.pk).update(time=create.time + timedelta(hours=1))
+
+        branch.merge(user=self.user, commit=True)
+
+        merged = Site.objects.get(pk=site.pk)
+        self.assertEqual(merged.description, 'Updated')
+        self.assertEqual(merged.created, create.time)
+
+    def test_revert_restore_ignores_malformed_timestamp(self):
+        """A malformed timestamp in the change data doesn't fail the restore of a deleted object."""
+        with event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+        branch = self._create_and_provision_branch()
+        with activate_branch(branch), event_tracking(self._make_request()):
+            Site.objects.get(pk=site.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        # revert() replays the branch's own changes
+        change = branch.get_changes().get(changed_object_id=site.pk, action='delete')
+        data = {**change.prechange_data, 'created': 'not-a-date', 'last_updated': 'not-a-date'}
+        type(change).objects.using(branch.connection_name).filter(pk=change.pk).update(prechange_data=data)
+
+        branch.revert(user=self.user, commit=True)
+
+        restored = Site.objects.get(pk=site.pk)
+        self.assertIsNotNone(restored.created)
+        self.assertIsNotNone(restored.last_updated)
+
     def test_merge_many_to_many_tags(self):
         """
         Test adding and removing many-to-many relationships (tags on site).
@@ -1284,29 +1556,29 @@ class BaseMergeTests:
         self.assertEqual(device2.virtual_chassis_id, vc_id)
         self.assertEqual(vc.master_id, device1_id)
 
-    @unittest.skip('Squash merge does not retrace cable paths after CREATE — see #150')
-    def test_merge_cable_path_recalculation(self):
+    def test_merge_virtual_chassis_position_swap(self):
         """
-        Test that cable paths are recalculated after merging a branch containing a new cable.
-        Refs: #150
+        Members swapping positions the way the virtual chassis edit view does it: the positions are freed by an
+        unlogged queryset update, so the changelog holds only two UPDATEs, each colliding with the other member.
         """
         site = Site.objects.create(name='Test Site', slug='test-site')
-        device_a = Device.objects.create(
-            name='Device A',
+        vc = VirtualChassis.objects.create(name='Test VC')
+        device1 = Device.objects.create(
+            name='Member 1',
             site=site,
             device_type=self.device_type,
             role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=1,
         )
-        device_b = Device.objects.create(
-            name='Device B',
+        device2 = Device.objects.create(
+            name='Member 2',
             site=site,
             device_type=self.device_type,
             role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=2,
         )
-        interface_a = Interface.objects.create(device=device_a, name='eth0', type='1000base-t')
-        interface_b = Interface.objects.create(device=device_b, name='eth0', type='1000base-t')
-        interface_a_id = interface_a.id
-        interface_b_id = interface_b.id
 
         branch = self._create_and_provision_branch()
 
@@ -1314,31 +1586,377 @@ class BaseMergeTests:
         request.id = uuid.uuid4()
         request.user = self.user
 
-        # In branch: connect the two interfaces with a cable
         with activate_branch(branch), event_tracking(request):
-            cable = Cable(
-                a_terminations=[Interface.objects.get(id=interface_a_id)],
-                b_terminations=[Interface.objects.get(id=interface_b_id)],
-            )
-            cable.save()
-            cable_id = cable.id
+            members = list(Device.objects.filter(pk__in=(device1.pk, device2.pk)).order_by('pk'))
+            for member, position in zip(members, (2, 1), strict=True):
+                member.snapshot()
+                member.vc_position = position
+            Device.objects.filter(pk__in=[m.pk for m in members]).update(vc_position=None)
+            for member in members:
+                member.save()
+
+        def assert_logged_positions(device, pre, post):
+            # Main logs the original positions, not the NULL the replay freed them with
+            change = ObjectChange.objects.filter(changed_object_id=device.pk, request_id=request.id).latest('pk')
+            self.assertEqual(change.prechange_data['vc_position'], pre)
+            self.assertEqual(change.postchange_data['vc_position'], post)
 
         branch.merge(user=self.user, commit=True)
 
-        self.assertTrue(Cable.objects.filter(id=cable_id).exists())
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual(device1.vc_position, 2)
+        self.assertEqual(device2.vc_position, 1)
+        assert_logged_positions(device1, 1, 2)
+        assert_logged_positions(device2, 2, 1)
 
-        # Verify cable paths were recalculated — not left empty after merge (#150 regression)
-        # A successful cable connection creates two CablePath records (one per endpoint)
-        self.assertEqual(CablePath.objects.count(), 2, 'Cable paths not populated after merge')
+        branch.revert(user=self.user, commit=True)
+
+        device1.refresh_from_db()
+        device2.refresh_from_db()
+        self.assertEqual(device1.vc_position, 1)
+        self.assertEqual(device2.vc_position, 2)
+        assert_logged_positions(device1, 2, 1)
+        assert_logged_positions(device2, 1, 2)
+
+    def test_merge_rack_position_swap(self):
+        """
+        Devices swapping rack units through a spare one across requests. Each step is valid on its own, but squash
+        collapses them into a direct swap, so the released position (a Decimal) must still be logged.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        rack = Rack.objects.create(site=site, name='Test Rack', u_height=42)
+        device1, device2 = (
+            Device.objects.create(
+                name=f'Device {position}',
+                site=site,
+                rack=rack,
+                position=position,
+                face=DeviceFaceChoices.FACE_FRONT,
+                device_type=self.device_type,
+                role=self.device_role,
+            )
+            for position in (1, 2)
+        )
+
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            for device, position in ((device1, 10), (device2, 1), (device1, 2)):
+                request = RequestFactory().get(reverse('home'))
+                request.id = uuid.uuid4()
+                request.user = self.user
+                with event_tracking(request):
+                    device = Device.objects.get(pk=device.pk)
+                    device.snapshot()
+                    device.position = position
+                    device.full_clean()
+                    device.save()
+
+        def assert_positions(position1, position2):
+            device1.refresh_from_db()
+            device2.refresh_from_db()
+            self.assertEqual((device1.position, device2.position), (position1, position2))
+            # Main never logs the NULL the replay freed a position with
+            for device in (device1, device2):
+                change = ObjectChange.objects.filter(
+                    changed_object_type=ContentType.objects.get_for_model(Device), changed_object_id=device.pk
+                ).latest('pk')
+                self.assertIsNotNone(change.prechange_data['position'])
+                self.assertIsNotNone(change.postchange_data['position'])
+
+        branch.merge(user=self.user, commit=True)
+        assert_positions(2, 1)
+
+        branch.revert(user=self.user, commit=True)
+        assert_positions(1, 2)
+
+    # -------------------------------------------------------------------------
+    # Cable replay scenarios. Refs: #150, #469, #687
+    # -------------------------------------------------------------------------
+
+    def test_merge_cable_create(self):
+        """Merge a branch which connects two existing interfaces with a new cable. Refs: #150"""
+        ports = self._create_interfaces()
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            cable = self._connect([ports.a1], [ports.b1])
+        self.assertEqual(CablePath.objects.count(), 0)
+
+        branch.merge(user=self.user, commit=True)
+
+        self._assert_connected(cable, ports.a1, ports.b1)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_revert_cable_create(self):
+        """Revert a merged branch which connected two existing interfaces with a new cable."""
+        ports = self._create_interfaces()
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            cable = self._connect([ports.a1], [ports.b1])
+        branch.merge(user=self.user, commit=True)
+
+        branch.revert(user=self.user, commit=True)
+
+        self.assertFalse(Cable.objects.filter(id=cable.id).exists())
+        self._assert_terminations(cable)
+        self._assert_endpoint(ports.a1)
+        self._assert_endpoint(ports.b1)
+        self.assertEqual(CablePath.objects.count(), 0)
+
+    def test_merge_cable_create_with_edited_endpoint(self):
+        """
+        Merge a branch which creates an interface, cables it, then edits it again.
+
+        Cabling back-fills the new interface's _path with a branch-local CablePath ID, which the
+        later edit captures in its change record; the merge must not replay that ID into main.
+        Refs: #684
+        """
+        ports = self._create_interfaces()
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                a3 = Interface.objects.create(
+                    device=Device.objects.get(id=ports.a1.device_id), name='eth2', type='1000base-t'
+                )
+            cable = self._connect([a3], [ports.b1])
+            with event_tracking(self._make_request()):
+                a3 = Interface.objects.get(id=a3.id)
+                a3.snapshot()
+                a3.description = 'Edited after cabling'
+                a3.save()
+        self.assertFalse(Interface.objects.filter(id=a3.id).exists())
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertEqual(Interface.objects.get(id=a3.id).description, 'Edited after cabling')
+        self._assert_connected(cable, a3, ports.b1)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_merge_cable_delete(self):
+        """Merge a branch which deletes an existing cable."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._delete_cable(cable)
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(Cable.objects.filter(id=cable.id).exists())
+        self._assert_terminations(cable)
+        self._assert_endpoint(ports.a1)
+        self._assert_endpoint(ports.b1)
+        self.assertEqual(CablePath.objects.count(), 0)
+
+    def test_revert_cable_delete(self):
+        """
+        Revert a merged branch which deleted an existing cable.
+
+        Restoring the Cable re-saves it with no terminations assigned in memory, so its save()
+        traces nothing; the paths are recreated by update_dependent_objects() once the
+        CableTerminations have been restored as well. Refs: #469
+        """
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._delete_cable(cable)
+        branch.merge(user=self.user, commit=True)
+
+        branch.revert(user=self.user, commit=True)
+
+        self._assert_connected(cable, ports.a1, ports.b1)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def _merge_cable_move(self, move_a, move_b):
+        """Merge a branch which moves the A and/or B end of an existing cable to another interface."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(
+                cable, a_terminations=[ports.a2] if move_a else None, b_terminations=[ports.b2] if move_b else None
+            )
+
+        branch.merge(user=self.user, commit=True)
+
+        new_a, new_b = (ports.a2 if move_a else ports.a1), (ports.b2 if move_b else ports.b1)
+        self._assert_connected(cable, new_a, new_b)
+        for old in {ports.a1, ports.b1} - {new_a, new_b}:
+            self._assert_endpoint(old)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def _revert_cable_move(self, move_a, move_b):
+        """Revert a merged branch which moved the A and/or B end of an existing cable."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(
+                cable, a_terminations=[ports.a2] if move_a else None, b_terminations=[ports.b2] if move_b else None
+            )
+        branch.merge(user=self.user, commit=True)
+
+        branch.revert(user=self.user, commit=True)
+
+        self._assert_connected(cable, ports.a1, ports.b1)
+        self._assert_endpoint(ports.a2)
+        self._assert_endpoint(ports.b2)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_merge_cable_move_a_end(self):
+        self._merge_cable_move(move_a=True, move_b=False)
+
+    def test_revert_cable_move_a_end(self):
+        self._revert_cable_move(move_a=True, move_b=False)
+
+    def test_merge_cable_move_b_end(self):
+        """Refs: #469"""
+        self._merge_cable_move(move_a=False, move_b=True)
+
+    def test_revert_cable_move_b_end(self):
+        """Refs: #469"""
+        self._revert_cable_move(move_a=False, move_b=True)
+
+    def test_merge_cable_move_both_ends(self):
+        self._merge_cable_move(move_a=True, move_b=True)
+
+    def test_revert_cable_move_both_ends(self):
+        self._revert_cable_move(move_a=True, move_b=True)
+
+    def _merge_cable_clear(self, end):
+        """Merge a branch which detaches one end of an existing cable, leaving it half-terminated."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        cleared, kept, kept_end = (ports.a1, ports.b1, 'B') if end == 'A' else (ports.b1, ports.a1, 'A')
+
+        def assert_half_terminated():
+            self._assert_terminations(cable, **{kept_end.lower(): [(kept, None, None)]})
+            self._assert_endpoint(kept, cable=cable, end=kept_end, peers=[])
+            self._assert_endpoint(cleared)
+            self.assertEqual(CablePath.objects.count(), 1)
+
+        with activate_branch(branch):
+            self._edit_cable(cable, **{f'{end.lower()}_terminations': []})
+            # NetBox traced this itself, so the merge below must reproduce it exactly
+            assert_half_terminated()
+
+        branch.merge(user=self.user, commit=True)
+
+        assert_half_terminated()
+
+    def _revert_cable_clear(self, end):
+        """Revert a merged branch which detached one end of an existing cable."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(cable, **{f'{end.lower()}_terminations': []})
+        branch.merge(user=self.user, commit=True)
+
+        branch.revert(user=self.user, commit=True)
+
+        self._assert_connected(cable, ports.a1, ports.b1)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_merge_cable_clear_a_end(self):
+        self._merge_cable_clear('A')
+
+    def test_revert_cable_clear_a_end(self):
+        self._revert_cable_clear('A')
+
+    def test_merge_cable_clear_b_end(self):
+        self._merge_cable_clear('B')
+
+    def test_revert_cable_clear_b_end(self):
+        self._revert_cable_clear('B')
+
+    def test_merge_cable_set_profile(self):
+        """
+        Merge a branch which assigns a profile to an existing unprofiled cable.
+
+        Changing the profile recreates both CableTerminations, so each interface's cable fields are
+        cleared and then restored with a connector and positions within the branch. Refs: #688
+        """
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(cable, profile=CableProfileChoices.SINGLE_1C1P)
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertEqual(Cable.objects.get(id=cable.id).profile, CableProfileChoices.SINGLE_1C1P)
+        self._assert_connected(cable, ports.a1, ports.b1, connector=1, positions=[1])
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_revert_cable_set_profile(self):
+        """Revert a merged branch which assigned a profile to an existing unprofiled cable. Refs: #688"""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1], [ports.b1])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(cable, profile=CableProfileChoices.SINGLE_1C1P)
+        branch.merge(user=self.user, commit=True)
+
+        branch.revert(user=self.user, commit=True)
+
+        self.assertEqual(Cable.objects.get(id=cable.id).profile, '')
+        self._assert_connected(cable, ports.a1, ports.b1)
+        self.assertEqual(CablePath.objects.count(), 2)
+
+    def test_merge_cable_reorder_terminations(self):
+        """
+        Merge a branch which swaps the A-end terminations of a 2C1P trunk cable.
+
+        A termination's connector follows its position in the end's list, so the swap rewires the
+        cable without changing the set of interfaces it connects.
+        """
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1, ports.a2], [ports.b1, ports.b2], profile=CableProfileChoices.TRUNK_2C1P)
+        self._assert_trunk(cable, [ports.a1, ports.a2], [ports.b1, ports.b2])
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(cable, a_terminations=[ports.a2, ports.a1])
+
+        branch.merge(user=self.user, commit=True)
+
+        self._assert_trunk(cable, [ports.a2, ports.a1], [ports.b1, ports.b2])
+        self.assertEqual(CablePath.objects.count(), 4)
+
+    def test_revert_cable_reorder_terminations(self):
+        """Revert a merged branch which swapped the A-end terminations of a 2C1P trunk cable."""
+        ports = self._create_interfaces()
+        cable = self._connect([ports.a1, ports.a2], [ports.b1, ports.b2], profile=CableProfileChoices.TRUNK_2C1P)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit_cable(cable, a_terminations=[ports.a2, ports.a1])
+        branch.merge(user=self.user, commit=True)
+
+        branch.revert(user=self.user, commit=True)
+
+        self._assert_trunk(cable, [ports.a1, ports.a2], [ports.b1, ports.b2])
+        self.assertEqual(CablePath.objects.count(), 4)
 
     def _create_ports(self, device):
         """Helper to create a front/rear port pair on a device, with no mapping between them."""
-        rear_port = RearPort.objects.create(
-            device=device, name='rear', type='8p8c', positions=4
-        )
-        front_port = FrontPort.objects.create(
-            device=device, name='front', type='8p8c', positions=4
-        )
+        rear_port = RearPort.objects.create(device=device, name='rear', type='8p8c', positions=4)
+        front_port = FrontPort.objects.create(device=device, name='front', type='8p8c', positions=4)
         return front_port, rear_port
 
     def test_merge_front_rear_port_mapping(self):
@@ -1482,8 +2100,9 @@ class BaseMergeTests:
         branch.merge(user=self.user, commit=True)
 
         self.assertEqual(
-            PortMapping.objects.filter(front_port_id=front_port_id).count(), 0,
-            'Port mapping deleted in branch was not removed from main on merge (#611)'
+            PortMapping.objects.filter(front_port_id=front_port_id).count(),
+            0,
+            'Port mapping deleted in branch was not removed from main on merge (#611)',
         )
 
     def test_merge_delete_after_main_delete(self):
@@ -1584,11 +2203,434 @@ class BaseMergeTests:
             msg='commit=False must not undo the previously merged change',
         )
 
+    def _rack_collision_branch(self):
+        """
+        Build the #632 scenario: a branch device and a main device independently claiming rack
+        unit 12. Returns (branch, branch_device).
+        """
+        site = Site.objects.create(name='Collision Site', slug='collision-site')
+        rack = Rack.objects.create(site=site, name='Collision Rack', u_height=42)
 
-class IterativeMergeTestCase(BaseMergeTests, TransactionTestCase):
+        branch = self._create_and_provision_branch()
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with activate_branch(branch), event_tracking(request):
+            branch_device = Device.objects.create(
+                name='Branch Device',
+                site=site,
+                rack=rack,
+                device_type=self.device_type,
+                role=self.device_role,
+                position=12,
+                face=DeviceFaceChoices.FACE_FRONT,
+            )
+
+        # Main independently takes the same slot
+        Device.objects.create(
+            name='Main Device',
+            site=site,
+            rack=rack,
+            device_type=self.device_type,
+            role=self.device_role,
+            position=12,
+            face=DeviceFaceChoices.FACE_FRONT,
+        )
+
+        return branch, branch_device
+
+    def test_merge_rack_position_collision_reports_the_underlying_error(self):
+        """
+        A merge blocked by main's occupancy of the rack unit must report what actually blocked
+        it, rather than swallowing the message and telling the user to fix a value that is
+        already valid within the branch. (#632)
+        """
+        branch, branch_device = self._rack_collision_branch()
+
+        # No conflict is detectable up front: different objects, so nothing diverges
+        self.assertFalse(
+            ChangeDiff.objects.filter(branch=branch).exclude(conflicts=None).exists(),
+            msg='the collision is between two distinct objects, so no ChangeDiff conflict exists',
+        )
+
+        with self.assertRaises(ValidationError) as ctx:
+            branch.merge(user=self.user, commit=True)
+
+        # Compare against the error's own text rather than pinning NetBox's exact wording
+        expected_detail = ctx.exception.message_dict['position'][0]
+
+        entry = build_error_report(ctx.exception)
+        self.assertEqual(entry['type'], 'validation_error')
+        self.assertEqual(entry['model'], 'device')
+        self.assertEqual(entry['field'], 'position')
+        self.assertEqual(entry['object_id'], branch_device.pk)
+        self.assertEqual(entry['detail'], expected_detail)
+        self.assertIn(expected_detail, get_entry_message(entry))
+
+        recommendations = [str(r) for r in get_merge_recommendations(entry, merge_strategy=self.MERGE_STRATEGY)]
+        # The remedy may lie in main, which the branch cannot see -- the report must say so
+        self.assertIn('main', recommendations[0])
+        self.assertIn('position', recommendations[0])
+        if self.MERGE_STRATEGY == BranchMergeStrategyChoices.SQUASH:
+            self.assertEqual(len(recommendations), 1)
+        else:
+            self.assertIn('Squash', recommendations[1])
+
+        # The branch survives the failed merge and can be retried
+        branch.refresh_from_db()
+        self.assertEqual(branch.status, BranchStatusChoices.READY)
+
+    def test_branch_side_fix_needs_squash_under_iterative(self):
+        """
+        Moving the branch device out of the contested slot only works under squash: iterative
+        re-applies the original CREATE at the colliding position before reaching the UPDATE
+        that moved it. This is why the report's recommendation names squash. (#632)
+        """
+        branch, branch_device = self._rack_collision_branch()
+
+        with self.assertRaises(ValidationError):
+            branch.merge(user=self.user, commit=True)
+
+        # Apply the remedy: move the branch device to a free slot
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+        with activate_branch(branch), event_tracking(request):
+            device = Device.objects.get(pk=branch_device.pk)
+            device.position = 21
+            device.save()
+
+        if self.MERGE_STRATEGY == BranchMergeStrategyChoices.SQUASH:
+            branch.merge(user=self.user, commit=True)
+            self.assertEqual(Device.objects.get(pk=branch_device.pk).position, 21)
+            return
+
+        with self.assertRaises(ValidationError) as ctx:
+            branch.merge(user=self.user, commit=True)
+
+        # The branch object is out of the contested slot, yet the replayed CREATE still carries
+        # the original position -- the retry fails on a value no longer present in the branch
+        with activate_branch(branch):
+            self.assertEqual(Device.objects.get(pk=branch_device.pk).position, 21)
+
+        entry = build_error_report(ctx.exception)
+        self.assertEqual(entry['type'], 'validation_error')
+        self.assertEqual(entry['detail'], ctx.exception.message_dict['position'][0])
+        self.assertIn(
+            'Squash',
+            str(get_merge_recommendations(entry, merge_strategy=self.MERGE_STRATEGY)[1]),
+            msg='the branch-side remedy is useless under iterative unless the report names squash',
+        )
+
+    def test_merge_invalid_branch_value_reports_the_underlying_error(self):
+        """
+        An ordinary bad value in the branch reports the same way: the message that blocked the
+        merge is quoted and the field is named. (#632)
+        """
+        site = Site.objects.create(name='Invalid Site', slug='invalid-site')
+        rack = Rack.objects.create(site=site, name='Invalid Rack', u_height=42)
+
+        branch = self._create_and_provision_branch()
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        # objects.create() skips full_clean(), so an invalid object can still reach the branch
+        with activate_branch(branch), event_tracking(request):
+            Device.objects.create(
+                name='Faceless Device',
+                site=site,
+                rack=rack,
+                device_type=self.device_type,
+                role=self.device_role,
+                position=12,
+                face='',
+            )
+
+        with self.assertRaises(ValidationError) as ctx:
+            branch.merge(user=self.user, commit=True)
+
+        entry = build_error_report(ctx.exception)
+        self.assertEqual(entry['type'], 'validation_error')
+        self.assertEqual(entry['field'], 'face')
+        self.assertEqual(entry['detail'], ctx.exception.message_dict['face'][0])
+        self.assertIn('face', str(get_merge_recommendations(entry, merge_strategy=self.MERGE_STRATEGY)[0]))
+
+    #
+    # Updates NetBox makes as a side effect of saving another object (netbox-community/netbox#23617). Each must be
+    # recorded with prechange data: without it, a merge overwrites concurrent edits in main and a revert fails.
+    #
+
+    def _edit(self, obj, **attrs):
+        """Apply a change-logged edit to an object in the active schema."""
+        with event_tracking(self._make_request()):
+            obj = type(obj).objects.get(pk=obj.pk)
+            obj.snapshot()
+            for name, value in attrs.items():
+                setattr(obj, name, value)
+            obj.save()
+
+    def test_merge_and_revert_wireless_link_create(self):
+        """Merge and revert a branch which links two existing interfaces with a new wireless link."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        device = Device.objects.create(name='Device', site=site, device_type=self.device_type, role=self.device_role)
+        interface_a, interface_b = (
+            Interface.objects.create(device=device, name=name, type='ieee802.11ac') for name in ('wlan0', 'wlan1')
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            link = WirelessLink.objects.create(
+                interface_a=Interface.objects.get(pk=interface_a.pk),
+                interface_b=Interface.objects.get(pk=interface_b.pk),
+                ssid='Link 1',
+            )
+        self._edit(interface_a, description='Edited in main')
+        self._edit(interface_b, description='Edited in main')
+
+        branch.merge(user=self.user, commit=True)
+
+        for interface in (interface_a, interface_b):
+            interface.refresh_from_db()
+            self.assertEqual(interface.wireless_link_id, link.pk)
+            self.assertEqual(interface.description, 'Edited in main')
+
+        branch.revert(user=self.user, commit=True)
+
+        # Deleting the link nulls wireless_link regardless, so only the descriptions show the undo kept main's edits
+        self.assertFalse(WirelessLink.objects.filter(pk=link.pk).exists())
+        for interface in (interface_a, interface_b):
+            interface.refresh_from_db()
+            self.assertIsNone(interface.wireless_link_id)
+            self.assertEqual(interface.description, 'Edited in main')
+
+    def _merge_primary_mac_assignment(self):
+        """Merge a branch which creates an interface designating an existing MAC address as its primary."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        device = Device.objects.create(name='Device', site=site, device_type=self.device_type, role=self.device_role)
+        mac = MACAddress.objects.create(mac_address='00:11:22:33:44:55')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            interface = Interface.objects.create(
+                device=device, name='eth0', type='1000base-t', primary_mac_address=MACAddress.objects.get(pk=mac.pk)
+            )
+        self._edit(mac, description='Edited in main')
+
+        branch.merge(user=self.user, commit=True)
+
+        mac.refresh_from_db()
+        interface.refresh_from_db()
+        self.assertEqual(mac.assigned_object, interface)
+        self.assertEqual(interface.primary_mac_address, mac)
+        self.assertEqual(mac.description, 'Edited in main')
+
+        return branch, mac, interface
+
+    def test_merge_primary_mac_assignment(self):
+        self._merge_primary_mac_assignment()
+
+    def test_revert_primary_mac_assignment(self):
+        """
+        Undo unassigns the MAC address while the interface which designates it as primary still exists, which
+        MACAddress.clean() rejects. Refs: #739
+        """
+        branch, mac, interface = self._merge_primary_mac_assignment()
+
+        branch.revert(user=self.user, commit=True)
+
+        mac.refresh_from_db()
+        self.assertFalse(Interface.objects.filter(pk=interface.pk).exists())
+        self.assertIsNone(mac.assigned_object_id)
+        self.assertEqual(mac.description, 'Edited in main')
+
+    def test_merge_and_revert_new_virtual_chassis_master(self):
+        """Merge and revert a branch which adds a new device to an existing virtual chassis as its master."""
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                device = Device.objects.create(
+                    name='Device',
+                    site=site,
+                    device_type=self.device_type,
+                    role=self.device_role,
+                    virtual_chassis=VirtualChassis.objects.get(pk=vc.pk),
+                    vc_position=1,
+                )
+            self._edit(vc, master=device)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, device.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
+    def test_merge_and_revert_config_template_sync(self):
+        """Merge and revert a branch which syncs a config template from its data file."""
+        source = DataSource.objects.create(name='Data Source', type='local', source_url='file:///tmp/')
+        content = b'original'
+        data_file = DataFile.objects.create(
+            source=source,
+            path='template.j2',
+            last_updated=timezone.now(),
+            size=len(content),
+            hash=hashlib.sha256(content).hexdigest(),
+            data=content,
+        )
+        template = ConfigTemplate(name='Template', data_file=data_file)
+        template.clean()
+        template.save()
+        content = b'updated'
+        DataFile.objects.filter(pk=data_file.pk).update(
+            size=len(content), hash=hashlib.sha256(content).hexdigest(), data=content
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            ConfigTemplate.objects.get(pk=template.pk).sync(save=True)
+        self._edit(template, description='Edited in main')
+
+        branch.merge(user=self.user, commit=True)
+
+        template.refresh_from_db()
+        self.assertEqual(template.template_code, 'updated')
+        self.assertEqual(template.description, 'Edited in main')
+
+        branch.revert(user=self.user, commit=True)
+
+        # template_code is not checked: undo's full_clean() re-syncs it from the unchanged data file
+        template.refresh_from_db()
+        self.assertEqual(template.description, 'Edited in main')
+
+    def test_merge_and_revert_parent_device_move(self):
+        """Merge and revert a branch which moves a parent device, and with it its child device, to another site."""
+        site1 = Site.objects.create(name='Site 1', slug='site-1')
+        site2 = Site.objects.create(name='Site 2', slug='site-2')
+        parent_type = DeviceType.objects.create(
+            manufacturer=self.manufacturer,
+            model='Parent',
+            slug='parent',
+            subdevice_role=SubdeviceRoleChoices.ROLE_PARENT,
+        )
+        child_type = DeviceType.objects.create(
+            manufacturer=self.manufacturer,
+            model='Child',
+            slug='child',
+            u_height=0,
+            subdevice_role=SubdeviceRoleChoices.ROLE_CHILD,
+        )
+        parent = Device.objects.create(name='Parent', site=site1, device_type=parent_type, role=self.device_role)
+        child = Device.objects.create(name='Child', site=site1, device_type=child_type, role=self.device_role)
+        DeviceBay.objects.create(device=parent, name='Bay 1', installed_device=child)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(parent, site=site2)
+        self._edit(child, description='Edited in main')
+
+        branch.merge(user=self.user, commit=True)
+
+        child.refresh_from_db()
+        self.assertEqual(child.site, site2)
+        self.assertEqual(child.description, 'Edited in main')
+
+        branch.revert(user=self.user, commit=True)
+
+        child.refresh_from_db()
+        self.assertEqual(child.site, site1)
+        self.assertEqual(child.description, 'Edited in main')
+
+    def _merge_component_of_moved_device(self, delete_old_location):
+        """Merge a branch which creates a device with an interface, then moves the device to another location."""
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            site = Site.objects.create(name='Site 1', slug='site-1')
+            location_a = Location.objects.create(site=site, name='Location A', slug='location-a')
+            device = Device.objects.create(
+                name='Device 1', site=site, location=location_a, device_type=self.device_type, role=self.device_role
+            )
+            interface = Interface.objects.create(device=device, name='eth0', type='1000base-t')
+            location_b = Location.objects.create(site=site, name='Location B', slug='location-b')
+        with activate_branch(branch):
+            self._edit(device, location=location_b)
+            if delete_old_location:
+                with event_tracking(self._make_request()):
+                    Location.objects.get(pk=location_a.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        interface = Interface.objects.get(pk=interface.pk)
+        self.assertEqual(interface._site_id, site.pk)
+        self.assertEqual(interface._location_id, location_b.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).location_id, location_b.pk)
+
+        branch.revert(user=self.user, commit=True)
+        self.assertFalse(Interface.objects.filter(pk=interface.pk).exists())
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+        self.assertFalse(Location.objects.filter(site=site).exists())
+
+    def _merge_component_of_device_moved_in_main(self, sync):
+        """Merge a branch which adds an interface to a device that main then moves to another location."""
+        site = Site.objects.create(name='Site 1', slug='site-1')
+        location_a = Location.objects.create(site=site, name='Location A', slug='location-a')
+        device = Device.objects.create(
+            name='Device 1', site=site, location=location_a, device_type=self.device_type, role=self.device_role
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            interface = Interface.objects.create(device=device, name='eth0', type='1000base-t')
+        with event_tracking(self._make_request()):
+            location_c = Location.objects.create(site=site, name='Location C', slug='location-c')
+        self._edit(device, location=location_c)
+        if sync:
+            branch.sync(user=self.user, commit=True)
+
+        branch.merge(user=self.user, commit=True)
+        self.assertEqual(Interface.objects.get(pk=interface.pk)._location_id, location_c.pk)
+
+        branch.revert(user=self.user, commit=True)
+        self.assertFalse(Interface.objects.filter(pk=interface.pk).exists())
+        self.assertEqual(Device.objects.get(pk=device.pk).location_id, location_c.pk)
+
+    def test_merge_component_of_device_moved_in_main_synced(self):
+        """Syncing first carries main's device move onto the branch's new component. Refs: #743"""
+        self._merge_component_of_device_moved_in_main(sync=True)
+
+    @unittest.expectedFailure
+    def test_merge_component_of_device_moved_in_main_unsynced(self):
+        """Cached fields are taken from the branch, so an unsynced main move is missed. Refs: #743"""
+        self._merge_component_of_device_moved_in_main(sync=False)
+
+    def test_merge_component_of_moved_device(self):
+        """A component's trigger-maintained _location follows its device's move. Refs: #743"""
+        self._merge_component_of_moved_device(delete_old_location=False)
+
+    def test_merge_component_of_moved_device_old_location_deleted(self):
+        """A component's stale _location must not reference a location deleted in the branch. Refs: #743"""
+        self._merge_component_of_moved_device(delete_old_location=True)
+
+
+class IterativeMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
     """Test cases for Branch merge using iterative merge strategy."""
 
     MERGE_STRATEGY = BranchMergeStrategyChoices.ITERATIVE
+
+    @unittest.expectedFailure
+    def test_merge_component_of_device_moved_in_main_synced(self):
+        """Iterative replays the component's logged create, whose cached fields predate the sync. Refs: #743"""
+        super().test_merge_component_of_device_moved_in_main_synced()
 
 
 class DiffForMergeTests(SimpleTestCase):

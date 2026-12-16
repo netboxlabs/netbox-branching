@@ -5,9 +5,7 @@ from netbox.registry import registry
 from .backends import get_branching_backend
 from .contextvars import active_branch
 
-__all__ = (
-    'BranchAwareRouter',
-)
+__all__ = ('BranchAwareRouter',)
 
 
 class BranchAwareRouter:
@@ -30,7 +28,7 @@ class BranchAwareRouter:
     def _get_db(self, model, **hints):
         # Warn & exit if branching support has not yet been initialized
         if 'branching' not in registry['model_features']:
-            warnings.warn(f"Routing database query for {model} before branching support is initialized.")
+            warnings.warn(f'Routing database query for {model} before branching support is initialized.')
             return None
 
         # Return the connection for the active branch (if any), provided the backend
