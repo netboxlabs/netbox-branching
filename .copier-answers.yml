@@ -30,5 +30,5 @@ ruff_version: 0.15.2
 serializers_layout: flat
 short_description: A git-like branching implementation for NetBox
 tables_layout: subpackage
-version: 1.2.4
+version: 1.2.5
 views_layout: flat
