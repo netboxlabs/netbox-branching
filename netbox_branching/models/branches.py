@@ -35,7 +35,7 @@ from netbox.models import PrimaryModel
 from netbox.models.features import JobsMixin
 from netbox.plugins import get_plugin_config
 from netbox_branching.choices import BranchEventTypeChoices, BranchMergeStrategyChoices, BranchStatusChoices
-from netbox_branching.constants import BRANCH_ACTIONS, SKIP_INDEXES
+from netbox_branching.constants import BRANCH_ACTIONS, RESERVED_BRANCH_NAMES, SKIP_INDEXES
 from netbox_branching.contextvars import active_branch
 from netbox_branching.merge_strategies import get_merge_strategy
 from netbox_branching.provisioning import (
@@ -71,7 +71,6 @@ __all__ = (
     'BranchEvent',
 )
 
-RESERVED_BRANCH_NAMES = ('main',)
 
 # pg_catalog.set_config(name, value, is_local=true) is the function-call form
 # of SET LOCAL — value is passed as a query parameter rather than interpolated.
@@ -285,14 +284,10 @@ class Branch(JobsMixin, PrimaryModel):
     def clean(self):
         super().clean()
 
-        # Reject names which are reserved
-        if self.name and self.name.strip().lower() in RESERVED_BRANCH_NAMES:
+        # Reject reserved names on new branches only, so existing branches remain editable
+        if self._state.adding and self.name and self.name.strip().lower() in RESERVED_BRANCH_NAMES:
             raise ValidationError(
-                {
-                    'name': _('"{name}" is a reserved name and cannot be used for a branch.').format(
-                        name=self.name
-                    )
-                }
+                {'name': _('"{name}" is a reserved name and cannot be used for a branch.').format(name=self.name)}
             )
 
         # Enforce the maximum number of total branches

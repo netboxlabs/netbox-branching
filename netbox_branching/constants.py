@@ -19,6 +19,7 @@ __all__ = (
     'INCLUDE_MODELS',
     'PG_UNIQUE_VIOLATION',
     'QUERY_PARAM',
+    'RESERVED_BRANCH_NAMES',
     'SKIP_INDEXES',
 )
 
@@ -47,6 +48,9 @@ EXEMPT_PATHS = (reverse_lazy('api-status'),)
 
 # URL query parameter name
 QUERY_PARAM = '_branch'
+
+# Branch names (lowercased) that would be confused with the main schema
+RESERVED_BRANCH_NAMES = ('main',)
 
 # Models which do not support change logging, but whose database tables
 # must be replicated for each branch to ensure proper functionality

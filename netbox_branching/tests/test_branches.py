@@ -167,6 +167,18 @@ class BranchTestCase(FastTeardownTransactionTestCase):
         with self.assertRaises(ValidationError):
             branch.full_clean()
 
+    def test_reserved_name(self):
+        """
+        Verify that a new branch cannot use a reserved name, but an existing one still validates.
+        """
+        for name in ('main', 'Main', ' MAIN '):
+            with self.subTest(name=name), self.assertRaises(ValidationError) as cm:
+                Branch(name=name).full_clean()
+            self.assertIn('name', cm.exception.error_dict)
+
+        Branch.objects.bulk_create((Branch(name='main'),))
+        Branch.objects.get(name='main').full_clean()
+
     @override_settings(
         CUSTOM_VALIDATORS={
             'netbox_branching.branch': [
