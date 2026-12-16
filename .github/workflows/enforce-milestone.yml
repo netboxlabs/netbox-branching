@@ -1,3 +1,4 @@
+---
 name: Enforce milestone on close
 
 on:
@@ -33,5 +34,7 @@ jobs:
             exit 0
           fi
 
-          gh issue reopen "$ISSUE" --comment \
-            "This issue was closed as completed without a milestone assigned, and has been reopened automatically. Please assign the milestone for the upcoming release, then close the issue again."
+          COMMENT="This issue was closed as completed without a milestone assigned, and has been"
+          COMMENT="$COMMENT reopened automatically."
+          COMMENT="$COMMENT Please assign the milestone for the upcoming release, then close the issue again."
+          gh issue reopen "$ISSUE" --comment "$COMMENT"

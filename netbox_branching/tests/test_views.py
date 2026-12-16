@@ -1181,6 +1181,41 @@ class ChangeDiffLayoutTestCase(TestCase):
         self.assertIn('<code>description</code>', content)
 
 
+class ChangeDiffListViewTestCase(TestCase):
+    """The change diff list offers only the actions ChangeDiff has views for."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = User.objects.create_user(username='difflist_super', is_superuser=True)
+        cls.branch = Branch(name='Diff List Branch', status=BranchStatusChoices.READY)
+        cls.branch.save(provision=False)
+        site = Site.objects.create(name='Diff List Site', slug='diff-list-site')
+        ChangeDiff(
+            branch=cls.branch,
+            object_type=ContentType.objects.get_for_model(Site),
+            object_id=site.pk,
+            action=ObjectChangeActionChoices.ACTION_CREATE,
+            modified={'name': 'Diff List Site'},
+        ).save()
+
+    def setUp(self):
+        self.client.force_login(self.superuser)
+
+    def test_list_omits_unsupported_actions(self):
+        response = self.client.get(reverse('plugins:netbox_branching:changediff_list'))
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertNotIn('name="_edit"', content)
+        self.assertNotIn('name="_delete"', content)
+        self.assertNotIn('="None', content)
+        self.assertNotIn('/None"', content)
+        self.assertIn('id="export_current_view"', content)
+
+        response = self.client.get(reverse('plugins:netbox_branching:changediff_list') + '?export=table')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response['Content-Type'].startswith('text/csv'))
+
+
 class BranchJobReportLayoutTestCase(TestCase):
     """Cover the merge report panels and the tab's visibility."""
 
