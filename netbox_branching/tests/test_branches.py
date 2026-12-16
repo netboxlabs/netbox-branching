@@ -169,14 +169,22 @@ class BranchTestCase(FastTeardownTransactionTestCase):
 
     def test_reserved_name(self):
         """
-        Verify that a new branch cannot use a reserved name, but an existing one still validates.
+        Verify that a branch cannot be created with or renamed to a reserved name, but an existing
+        branch which already has one still validates.
         """
         for name in ('main', 'Main', ' MAIN '):
             with self.subTest(name=name), self.assertRaises(ValidationError) as cm:
                 Branch(name=name).full_clean()
             self.assertIn('name', cm.exception.error_dict)
 
-        Branch.objects.bulk_create((Branch(name='main'),))
+        Branch.objects.bulk_create((Branch(name='Branch 1'), Branch(name='main')))
+
+        branch = Branch.objects.get(name='Branch 1')
+        branch.name = 'Main'
+        with self.assertRaises(ValidationError) as cm:
+            branch.full_clean()
+        self.assertIn('name', cm.exception.error_dict)
+
         Branch.objects.get(name='main').full_clean()
 
     @override_settings(

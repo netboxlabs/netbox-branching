@@ -284,8 +284,12 @@ class Branch(JobsMixin, PrimaryModel):
     def clean(self):
         super().clean()
 
-        # Reject reserved names on new branches only, so existing branches remain editable
-        if self._state.adding and self.name and self.name.strip().lower() in RESERVED_BRANCH_NAMES:
+        # Reject reserved names on create or rename; an existing branch keeping its name stays editable
+        if (
+            self.name
+            and self.name.strip().lower() in RESERVED_BRANCH_NAMES
+            and (self._state.adding or not Branch.objects.filter(pk=self.pk, name=self.name).exists())
+        ):
             raise ValidationError(
                 {'name': _('"{name}" is a reserved name and cannot be used for a branch.').format(name=self.name)}
             )
