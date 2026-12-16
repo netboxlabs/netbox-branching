@@ -1,5 +1,20 @@
 # Change Log
 
+## v1.3.0-beta1
+
+This beta release adds support for NetBox v4.8.0-beta1. NetBox v4.7 remains supported.
+
+### Breaking Changes
+
+* The branch selector and branch activation now offer only branches the user holds the `view_branch` permission on. Grant non-superusers `view_branch` before upgrading, or they lose access to branching.
+
+### Enhancements
+
+* [#312](https://github.com/netboxlabs/netbox-branching/issues/312) - Enforce object-based permissions on branches
+* [#752](https://github.com/netboxlabs/netbox-branching/issues/752) - Include `display_url` in Branch and ChangeDiff API responses
+
+---
+
 ## v1.2.5
 
 ### Bug Fixes
