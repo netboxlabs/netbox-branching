@@ -24,7 +24,7 @@ class AppConfig(PluginConfig):
     author = __author__
     author_email = __email__
     base_url = 'branching'
-    min_version = '4.8.0-beta1'
+    min_version = '4.7.0'
     max_version = '4.8.99'
 
     # Remember to update COMPATIBILITY.md when modifying the minimum/maximum supported NetBox versions.

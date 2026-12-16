@@ -15,9 +15,9 @@ github_org: netboxlabs
 layout_style: custom
 models_layout: subpackage
 netbox_max_version: 4.8.99
-netbox_min_version: 4.8.0
+netbox_min_version: 4.7.0
 netbox_test_max_ref: v4.8.0-beta1
-netbox_test_min_ref: v4.8.0-beta1
+netbox_test_min_ref: v4.7.0
 package_name: netbox_branching
 plugin_name: NetBox Branching
 python_version: '3.12'

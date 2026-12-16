@@ -16,7 +16,7 @@ here, follow this document.
 
 ## Repository Overview
 
-`netbox-branching` is a NetBox plugin that adds git-like branching to the network source-of-truth platform. Each branch is an isolated PostgreSQL schema copy of the database; users make changes within a branch and merge back to the main schema. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_branching`, mounted at `/branching/`). Requires PostgreSQL (schema isolation), Redis (background jobs), and NetBox 4.8.0+. The supported NetBox version range is declared by `min_version` / `max_version` in `netbox_branching/__init__.py` and summarised per release in `COMPATIBILITY.md`; check those rather than relying on a version quoted here.
+`netbox-branching` is a NetBox plugin that adds git-like branching to the network source-of-truth platform. Each branch is an isolated PostgreSQL schema copy of the database; users make changes within a branch and merge back to the main schema. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_branching`, mounted at `/branching/`). Requires PostgreSQL (schema isolation), Redis (background jobs), and NetBox 4.7.0+. The supported NetBox version range is declared by `min_version` / `max_version` in `netbox_branching/__init__.py` and summarised per release in `COMPATIBILITY.md`; check those rather than relying on a version quoted here.
 
 ## Tech Stack
 
@@ -250,7 +250,7 @@ The `testing/configuration.py` sets `PLUGINS = ['netbox_branching']`, configures
 
 After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`
 (`testing/configuration.py` sets `DEVELOPER = True`, which NetBox requires for it). Generate migrations
-against a NetBox 4.8.0 checkout, so every core migration they depend on exists at the declared floor.
+against a NetBox 4.7.0 checkout, so every core migration they depend on exists at the declared floor.
 
 ## Testing
 
