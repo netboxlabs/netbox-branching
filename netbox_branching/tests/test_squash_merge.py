@@ -10,10 +10,11 @@ from django.test import RequestFactory
 from django.urls import reverse
 
 from circuits.models import Circuit, CircuitTermination, CircuitType, Provider
-from dcim.models import Cable, CablePath, Device, Interface, Location, MACAddress, Region, Site, VirtualChassis
+from dcim.models import Device, Interface, Location, MACAddress, Region, Site, VirtualChassis
 from ipam.models import IPAddress
 from netbox.context_managers import event_tracking
 from netbox_branching.choices import BranchMergeStrategyChoices, BranchStatusChoices
+from netbox_branching.models import ObjectChange
 from netbox_branching.tests.utils import FastTeardownTransactionTestCase
 from netbox_branching.utilities import activate_branch
 
@@ -365,6 +366,177 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
         self.assertFalse(Device.objects.filter(id=device_id).exists())
         self.assertFalse(Interface.objects.filter(id=iface_id).exists())
         self.assertFalse(IPAddress.objects.filter(id=ip_id).exists())
+
+    def test_merge_and_revert_device_primary_ip_existing_in_main(self):
+        """
+        A new Device whose primary_ip4 is an IP from main, reassigned to the device's new interface, forms a
+        cycle through an UPDATE:
+
+            Device    (CREATE) --primary_ip4 (nullable FK)--> IPAddress
+            IPAddress (UPDATE) --assigned_object (GFK)------> Interface
+            Interface (CREATE) --device (FK)----------------> Device
+
+        Device.primary_ip4 is deferred until after the IP's UPDATE, so revert clears it before unassigning the IP.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        ip = IPAddress.objects.create(address='10.0.0.1/24')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch), event_tracking(self._make_request()):
+            device = Device.objects.create(
+                name='Test Device', site=site, device_type=self.device_type, role=self.device_role
+            )
+            iface = Interface.objects.create(device=device, name='eth0', type='virtual')
+            branch_ip = IPAddress.objects.get(pk=ip.pk)
+            branch_ip.snapshot()
+            branch_ip.assigned_object = iface
+            branch_ip.save()
+            device.snapshot()
+            device.primary_ip4 = branch_ip
+            device.save()
+
+        branch.merge(user=self.user, commit=True)
+
+        ip.refresh_from_db()
+        self.assertEqual(Device.objects.get(pk=device.pk).primary_ip4_id, ip.pk)
+        self.assertEqual(ip.assigned_object_id, iface.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        ip.refresh_from_db()
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+        self.assertFalse(Interface.objects.filter(pk=iface.pk).exists())
+        self.assertIsNone(ip.assigned_object_id)
+
+    def test_merge_and_revert_new_virtual_chassis_master_update_without_snapshot(self):
+        """
+        A later UPDATE of the new master logged without a pre-change snapshot doesn't date its virtual_chassis
+        to that change, so the reference set on CREATE is not deferred past the chassis' own UPDATE.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            with event_tracking(self._make_request()):
+                device = Device.objects.create(
+                    name='Device',
+                    site=site,
+                    device_type=self.device_type,
+                    role=self.device_role,
+                    virtual_chassis=VirtualChassis.objects.get(pk=vc.pk),
+                    vc_position=1,
+                )
+            self._edit(vc, master=device)
+            self._edit(device, comments='Edited')
+            # Simulate a change logged without a pre-change snapshot
+            updated = (
+                ObjectChange.objects.using(branch.connection_name)
+                .filter(action='update', changed_object_type=ContentType.objects.get_for_model(Device))
+                .update(prechange_data=None)
+            )
+            self.assertEqual(updated, 1)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, device.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
+    def test_merge_and_revert_virtual_chassis_master_reassigned_without_snapshot(self):
+        """
+        An UPDATE logged without a pre-change snapshot undates the fields it sets, so the chassis' master moving to
+        a new member isn't dated to an earlier, snapshotted change of master and the member's virtual_chassis isn't
+        deferred past it.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        existing = Device.objects.create(
+            name='Existing',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=1,
+        )
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(vc, master=existing)
+            with event_tracking(self._make_request()):
+                device = Device.objects.create(
+                    name='Device', site=site, device_type=self.device_type, role=self.device_role
+                )
+            self._edit(device, virtual_chassis=VirtualChassis.objects.get(pk=vc.pk), vc_position=2)
+            self._edit(vc, master=device)
+            # Simulate the last change of master logged without a pre-change snapshot
+            changes = ObjectChange.objects.using(branch.connection_name)
+            last = changes.filter(
+                action='update', changed_object_type=ContentType.objects.get_for_model(VirtualChassis)
+            ).latest('time')
+            changes.filter(pk=last.pk).update(prechange_data=None)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, device.pk)
+        self.assertEqual(Device.objects.get(pk=device.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists())
+
+    def test_merge_and_revert_virtual_chassis_master_primary_ip_on_later_member(self):
+        """
+        A member which joins an existing virtual chassis after its master was designated stays a member on CREATE:
+        the master's primary IP, on that member's interface, was set later still and is only valid given it.
+
+            Member    (CREATE) --virtual_chassis (nullable FK)--> VirtualChassis
+            VirtualChassis (UPDATE) --master (nullable FK)------> Master
+            Master    (CREATE) --primary_ip4 (nullable FK)------> IPAddress
+            IPAddress (CREATE) --assigned_object (GFK)----------> Interface
+            Interface (CREATE) --device (FK)--------------------> Member
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='VC')
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            branch_vc = VirtualChassis.objects.get(pk=vc.pk)
+            with event_tracking(self._make_request()):
+                master, member = (
+                    Device.objects.create(name=name, site=site, device_type=self.device_type, role=self.device_role)
+                    for name in ('Master', 'Member')
+                )
+            self._edit(master, virtual_chassis=branch_vc, vc_position=1)
+            self._edit(vc, master=master)
+            self._edit(member, virtual_chassis=branch_vc, vc_position=2)
+            with event_tracking(self._make_request()):
+                iface = Interface.objects.create(device=member, name='eth0', type='virtual')
+                ip = IPAddress.objects.create(address='10.0.0.1/24', assigned_object=iface)
+            self._edit(master, primary_ip4=ip)
+
+        branch.merge(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertEqual(vc.master_id, master.pk)
+        self.assertEqual(Device.objects.get(pk=master.pk).primary_ip4_id, ip.pk)
+        self.assertEqual(Device.objects.get(pk=member.pk).virtual_chassis_id, vc.pk)
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        self.assertIsNone(vc.master_id)
+        self.assertFalse(Device.objects.filter(pk__in=(master.pk, member.pk)).exists())
+        self.assertFalse(IPAddress.objects.filter(pk=ip.pk).exists())
 
     def test_merge_device_dual_primary_ip4_and_ip6(self):
         """
@@ -1051,52 +1223,3 @@ class SquashMergeTestCase(BaseMergeTests, FastTeardownTransactionTestCase):
             Site.objects.filter(id=site_id).exists(),
             msg='UPDATE+DELETE must collapse to a single DELETE; main row remains',
         )
-
-    def test_revert_cable_path_recalculation(self):
-        """
-        Test that cable paths are recreated when reverting a branch which deleted a cable.
-
-        Restoring the Cable re-saves it with no terminations assigned in memory, so its save()
-        traces nothing; the paths are recreated by update_dependent_objects() once the
-        CableTerminations have been restored as well. Refs: #469
-
-        Squash only: the same revert under the iterative strategy fails earlier, on unrelated
-        ordering — an Interface is restored while the Cable it references is still deleted.
-        """
-        site = Site.objects.create(name='Test Site', slug='test-site')
-        device_a = Device.objects.create(
-            name='Device A', site=site, device_type=self.device_type, role=self.device_role
-        )
-        device_b = Device.objects.create(
-            name='Device B', site=site, device_type=self.device_type, role=self.device_role
-        )
-        interface_a = Interface.objects.create(device=device_a, name='eth0', type='1000base-t')
-        interface_b = Interface.objects.create(device=device_b, name='eth0', type='1000base-t')
-
-        with event_tracking(self._make_request()):
-            cable = Cable(a_terminations=[interface_a], b_terminations=[interface_b])
-            cable.save()
-        cable_id = cable.id
-        self.assertEqual(CablePath.objects.count(), 2)
-
-        branch = self._create_and_provision_branch()
-
-        # In branch: delete the cable
-        with activate_branch(branch), event_tracking(self._make_request()):
-            Cable.objects.get(id=cable_id).delete()
-
-        branch.merge(user=self.user, commit=True)
-        self.assertFalse(Cable.objects.filter(id=cable_id).exists())
-        self.assertEqual(CablePath.objects.count(), 0)
-
-        branch.revert(user=self.user, commit=True)
-
-        self.assertTrue(Cable.objects.filter(id=cable_id).exists())
-        self.assertEqual(CablePath.objects.count(), 2, 'Cable paths not restored after revert')
-
-    def _make_request(self):
-        """Build a per-test request for event_tracking()."""
-        request = RequestFactory().get(reverse('home'))
-        request.id = uuid.uuid4()
-        request.user = self.user
-        return request

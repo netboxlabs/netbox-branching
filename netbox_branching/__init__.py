@@ -1,3 +1,7 @@
+__author__ = 'NetBox Labs'
+__email__ = 'support@netboxlabs.com'
+__version__ = '1.2.5'
+
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.utils.module_loading import import_string
@@ -10,16 +14,23 @@ from .utilities import supports_branching
 
 
 class AppConfig(PluginConfig):
+    """NetBox Branching configuration."""
+
     name = 'netbox_branching'
+    label = 'netbox_branching'
     verbose_name = 'NetBox Branching'
     description = 'A git-like branching implementation for NetBox'
-    version = '1.2.2'
+    version = __version__
+    author = __author__
+    author_email = __email__
     base_url = 'branching'
+    min_version = '4.7.0'
+    max_version = '4.7.99'
+
     # Remember to update COMPATIBILITY.md when modifying the minimum/maximum supported NetBox versions.
     # NetBox 4.7 replaced django-mptt with a PostgreSQL ltree implementation and moved ltree/denorm
     # maintenance into database triggers; branch provisioning replicates those triggers, so 4.7 is required.
-    min_version = '4.7.0'
-    max_version = '4.7.99'
+
     middleware = ('netbox_branching.middleware.BranchMiddleware',)
     default_settings = {
         # The maximum number of working branches (excludes merged & archived branches)

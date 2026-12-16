@@ -2,10 +2,13 @@
 Squash merge strategy implementation with functions for collapsing and ordering ObjectChanges.
 """
 
+import json
+from collections import defaultdict
 from enum import StrEnum
 
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
+from django.core import serializers
 from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, models
 
@@ -13,9 +16,13 @@ from netbox.context_managers import event_tracking
 
 from ..error_report import annotate_validation_error
 from ..signals import squash_dependency_graph_built
+from ..utilities import UniqueValueReleaser
 from .strategy import MergeStrategy
 
 __all__ = ('SquashMergeStrategy',)
+
+# Rows fetched per query when refreshing squashed creates' private fields
+PRIVATE_FIELDS_CHUNK_SIZE = 1000
 
 
 class ActionType(StrEnum):
@@ -42,7 +49,12 @@ class CollapsedChange:
         self.prechange_data = {}
         self.postchange_data = {}
         self.last_change = None  # The most recent ObjectChange (for metadata)
+        self.first_change_time = None  # Time of the first ObjectChange
         self.synthetic = False  # True for UPDATEs injected by cycle breaking
+        self.touched_fields = set()  # Fields altered by any individual UPDATE, even if net unchanged
+        self.touched_at = {}  # Field -> (time, pk) of the last UPDATE which altered it
+        self.created_at = None  # (time, pk) of the CREATE, if any
+        self.undated = False  # True if an UPDATE lacked a pre-change snapshot, so its fields can't be dated
 
         # Dependencies for ordering
         self.depends_on = set()  # Set of keys this change depends on
@@ -79,12 +91,24 @@ class CollapsedChange:
         if self.final_action is None:
             logger.debug(f'  [{self.change_count}] CREATE')
             self.final_action = ActionType.CREATE
+            self.created_at = (change.time, change.pk)
             self._set_initial_data(change)
         else:
             logger.warning(f'  [{self.change_count}] Unexpected CREATE after {self.final_action} for {self}')
 
     def _add_change_update(self, change, logger):
         """Handle UPDATE action."""
+        pre, post = change.prechange_data or {}, change.postchange_data or {}
+        touched = {k for k in pre.keys() | post.keys() if pre.get(k) != post.get(k)}
+        self.touched_fields.update(touched)
+        # Without a pre-change snapshot every set field looks altered, so nothing can be dated to this change and
+        # any field it sets may have changed since an earlier dated UPDATE
+        if pre:
+            self.touched_at.update(dict.fromkeys(touched, (change.time, change.pk)))
+        else:
+            self.undated = True
+            for name in post:
+                self.touched_at.pop(name, None)
         if self.final_action is None:
             self.final_action = ActionType.UPDATE
             self._set_initial_data(change)
@@ -117,6 +141,7 @@ class CollapsedChange:
     def _set_initial_data(self, change):
         """Helper to set initial pre/postchange data for first CREATE or UPDATE."""
         self.prechange_data = change.prechange_data or {}
+        self.first_change_time = change.time
         if change.postchange_data:
             self.postchange_data.update(change.postchange_data)
 
@@ -137,6 +162,10 @@ class CollapsedChange:
         )
         # Use last_change for migrate() to have the correct metadata
         dummy_change.pk = self.last_change.pk
+        # A collapsed CREATE is dated by the CREATE itself, not by a later update
+        dummy_change.time = self.first_change_time if self.final_action == ActionType.CREATE else self.last_change.time
+        if self.final_action == ActionType.UPDATE:
+            dummy_change.replay_fields = self.touched_fields
         return dummy_change
 
 
@@ -189,6 +218,31 @@ class SquashMergeStrategy(MergeStrategy):
                     )
                     collapsed.final_action = ActionType.SKIP
 
+    @staticmethod
+    def _refresh_private_fields(branch, collapsed_changes):
+        """
+        Take each collapsed CREATE's private (underscore-prefixed) fields from its current row in the branch. These
+        hold derived state, often kept by database triggers which log no change, so the last logged value can be stale.
+        UPDATEs replay only public fields, leaving private ones to the destination. Values derived from objects main
+        changed after the last sync stay stale until the branch is synced. (#743)
+        """
+        creates_by_model = defaultdict(dict)
+        for collapsed in collapsed_changes.values():
+            if collapsed.final_action == ActionType.CREATE:
+                creates_by_model[collapsed.model_class][collapsed.key[1]] = collapsed
+
+        for model, creates in creates_by_model.items():
+            fields = [field.name for field in model._meta.concrete_fields if field.name.startswith('_')]
+            if not fields:
+                continue
+            queryset = model._base_manager.using(branch.connection_name).only('pk', *fields)
+            pks = list(creates)
+            for i in range(0, len(pks), PRIVATE_FIELDS_CHUNK_SIZE):
+                instances = queryset.filter(pk__in=pks[i : i + PRIVATE_FIELDS_CHUNK_SIZE])
+                for row in json.loads(serializers.serialize('json', instances, fields=fields)):
+                    data = creates[row['pk']].postchange_data
+                    data.update({name: value for name, value in row['fields'].items() if name in data})
+
     def merge(self, branch, changes, request, logger, user):
         """
         Apply changes after collapsing them by object and ordering by dependencies.
@@ -198,6 +252,7 @@ class SquashMergeStrategy(MergeStrategy):
         logger.info('Collapsing ObjectChanges by object (incremental)...')
         collapsed_changes, _ = SquashMergeStrategy._collapse_changes(changes, logger)
         SquashMergeStrategy._skip_updates_missing_in_main(collapsed_changes, logger)
+        SquashMergeStrategy._refresh_private_fields(branch, collapsed_changes)
 
         # Order collapsed changes based on dependencies
         ordered_changes = SquashMergeStrategy._order_collapsed_changes(collapsed_changes, logger, operation='merge')
@@ -205,7 +260,10 @@ class SquashMergeStrategy(MergeStrategy):
         # Apply collapsed changes in order
         logger.info(f'Applying {len(ordered_changes)} collapsed changes...')
         applied_pks_by_model = {}
-        for i, collapsed in enumerate(ordered_changes, 1):
+        # Collapsing spans requests, so unique values handed between objects are freed across the whole merge
+        dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
+        releaser = UniqueValueReleaser(dummy_changes)
+        for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
 
@@ -217,12 +275,11 @@ class SquashMergeStrategy(MergeStrategy):
                 f'(from {collapsed.change_count} original changes)'
             )
 
+            releaser.release(i - 1, dummy_change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = last_change.request_id
                 request.user = user
 
-                # Create a dummy ObjectChange from the collapsed change and apply it
-                dummy_change = collapsed.generate_object_change()
                 try:
                     # A synthetic UPDATE only exists to sequence a real change; if main has
                     # already lost the object, skip it rather than fail the merge — the paired
@@ -266,7 +323,9 @@ class SquashMergeStrategy(MergeStrategy):
         # Undo collapsed changes in dependency order
         logger.info(f'Undoing {len(ordered_changes)} collapsed changes in dependency order...')
         restored_pks_by_model = {}
-        for i, collapsed in enumerate(ordered_changes, 1):
+        dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
+        releaser = UniqueValueReleaser(dummy_changes, reverse=True)
+        for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
 
@@ -277,12 +336,10 @@ class SquashMergeStrategy(MergeStrategy):
                 f'{model_class._meta.verbose_name} (ID: {collapsed.key[1]})'
             )
 
+            releaser.release(i - 1, dummy_change, DEFAULT_DB_ALIAS, logger)
             with event_tracking(request):
                 request.id = last_change.request_id
                 request.user = user
-
-                # Create a dummy ObjectChange from the collapsed change and undo it
-                dummy_change = collapsed.generate_object_change()
                 dummy_change.undo(branch, using=DEFAULT_DB_ALIAS, logger=logger)
 
             # Undoing a delete restores the object as an applied create does; undoing an update can re-terminate
@@ -486,6 +543,74 @@ class SquashMergeStrategy(MergeStrategy):
                 yield field.name, target_key, False
 
     @staticmethod
+    def _set_at(collapsed, field_name):
+        """Return the (time, pk) of the change which last set the FK or GFK ``field_name``, or None if unknown."""
+        field = collapsed.model_class._meta.get_field(field_name)
+        if isinstance(field, GenericForeignKey):
+            names = (field.fk_field, field.ct_field, field.ct_field + '_id')
+        else:
+            names = (field_name,)
+        touched = [collapsed.touched_at[name] for name in names if name in collapsed.touched_at]
+        if touched:
+            return max(touched)
+        return None if collapsed.undated else collapsed.created_at
+
+    @staticmethod
+    def _defer_references_to_updates(collapsed_changes, logger):
+        """
+        Defer a CREATE's nullable FK to an updated object where, when the change log set it, that object already
+        led back to the CREATE through references set earlier. Such a reference was only valid given the UPDATE
+        (an interface's primary MAC must first be assigned to it), so the CREATE lands without it and a synthetic
+        UPDATE restores it after the referenced object's own UPDATE; revert then clears it first. (#739)
+
+        A reference set before the way back existed was valid without it and is left alone, as is one whose
+        timing is unknown: deferring those would fail the validation of whatever was set after them instead.
+        """
+        creates = {key: c for key, c in collapsed_changes.items() if c.final_action == ActionType.CREATE}
+        ct_cache = {}
+        nodes = dict(creates)
+        for key, c in collapsed_changes.items():
+            # Only an UPDATE pointing at a CREATE can lead back to one
+            if c.final_action == ActionType.UPDATE and next(
+                SquashMergeStrategy._iter_references(c, creates, ct_cache, c.postchange_data), None
+            ):
+                nodes[key] = c
+        if len(nodes) == len(creates):
+            return
+
+        edges = {key: [] for key in nodes}  # src -> [(dst, set_at)]
+        candidates = []
+        for key, collapsed in nodes.items():
+            is_update = collapsed.final_action == ActionType.UPDATE
+            refs = SquashMergeStrategy._iter_references(collapsed, nodes, ct_cache, collapsed.postchange_data)
+            for field_name, target_key, breakable in refs:
+                to_update = nodes[target_key].final_action == ActionType.UPDATE
+                if is_update and to_update:
+                    continue
+                set_at = SquashMergeStrategy._set_at(collapsed, field_name)
+                if set_at is None:
+                    continue
+                edges[key].append((target_key, set_at))
+                # A reference carried by the CREATE itself predates anything the UPDATE could point back with
+                if to_update and breakable and field_name in collapsed.touched_at:
+                    candidates.append((key, field_name, target_key, set_at))
+
+        for src, field_name, dst, set_at in candidates:
+            # Search from the UPDATE back to the CREATE along references set before this one
+            seen, stack = {dst}, [dst]
+            while stack and src not in seen:
+                for target_key, target_set_at in edges[stack.pop()]:
+                    if target_set_at < set_at and target_key not in seen:
+                        seen.add(target_key)
+                        stack.append(target_key)
+            if src in seen:
+                logger.info(
+                    f'  Deferring {nodes[src].model_class.__name__}:{src[1]}.{field_name} until after the update of '
+                    f'{nodes[dst].model_class.__name__}:{dst[1]}'
+                )
+                SquashMergeStrategy._defer_fk(collapsed_changes, nodes[src], field_name, after=dst)
+
+    @staticmethod
     def _find_cycle(adjacency):
         """
         Return a single cycle in the directed graph ``adjacency`` (mapping key -> ordered
@@ -539,7 +664,7 @@ class SquashMergeStrategy(MergeStrategy):
         return None
 
     @staticmethod
-    def _defer_fk(collapsed_changes, collapsed, field_name):
+    def _defer_fk(collapsed_changes, collapsed, field_name, after=None):
         """
         Break a cycle at ``collapsed``'s nullable FK ``field_name`` by removing the reference
         from the operation itself and pairing it with a synthetic UPDATE that carries the
@@ -559,6 +684,8 @@ class SquashMergeStrategy(MergeStrategy):
         FKs on the same object safe: a later deferral NULLs another field in this snapshot,
         but because that field is unchanged between this UPDATE's pre/post it is excluded
         from the diff and therefore never clobbers the value restored by its own UPDATE.
+
+        ``after`` is an extra key the synthetic UPDATE must follow (the referenced object's own UPDATE).
         """
         is_delete = collapsed.final_action == ActionType.DELETE
         data = collapsed.prechange_data if is_delete else collapsed.postchange_data
@@ -582,8 +709,8 @@ class SquashMergeStrategy(MergeStrategy):
 
         # The manual dependency edges below survive _build_fk_dependency_graph, which runs
         # afterwards and only adds to these sets. They are required in the DELETE direction
-        # (nothing else orders an UPDATE ahead of its own object's DELETE) and belt-and-braces
-        # in the CREATE direction, where the cycle already implies the ordering.
+        # (nothing else orders an UPDATE ahead of its own object's DELETE) and for ``after``
+        # (nothing orders an UPDATE after another UPDATE), and belt-and-braces otherwise.
         if is_delete:
             # UPDATE clears the reference, then the DELETE can proceed: original -> NULL.
             # _build_fk_dependency_graph will also read the other FKs in this full snapshot and
@@ -599,6 +726,9 @@ class SquashMergeStrategy(MergeStrategy):
             update_collapsed.postchange_data = original
             update_collapsed.depends_on.add(collapsed.key)
             collapsed.depended_by.add(update_key)
+            if after is not None:
+                update_collapsed.depends_on.add(after)
+                collapsed_changes[after].depended_by.add(update_key)
 
         collapsed_changes[update_key] = update_collapsed
 
@@ -617,10 +747,13 @@ class SquashMergeStrategy(MergeStrategy):
         specialisation of this routine. The three-node primary-IP loop
         (Device → IPAddress → Interface → Device) is broken at ``Device.primary_ip4``, and
         the Interface ↔ MACAddress delete loop at ``Interface.primary_mac_address`` (#668).
+        A CREATE's reference to an updated object which refers back to it is deferred first; see
+        ``_defer_references_to_updates``.
 
         Cycles containing no deferrable (nullable concrete FK) edge are left in place for
         the topological sort to report, as before.
         """
+        SquashMergeStrategy._defer_references_to_updates(collapsed_changes, logger)
         for action in (ActionType.CREATE, ActionType.DELETE):
             SquashMergeStrategy._break_cycles_for_action(collapsed_changes, action, logger)
 

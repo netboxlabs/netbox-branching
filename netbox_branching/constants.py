@@ -1,3 +1,4 @@
+from django.http import HttpHeaders
 from django.urls import reverse_lazy
 
 try:
@@ -10,6 +11,8 @@ except ImportError:
 __all__ = (
     'BRANCH_ACTIONS',
     'BRANCH_HEADER',
+    'BRANCH_HEADER_META',
+    'CONFLICTS_PREVIEW_LIMIT',
     'COOKIE_NAME',
     'EXEMPT_MODELS',
     'EXEMPT_PATHS',
@@ -20,11 +23,15 @@ __all__ = (
 )
 
 
+# Maximum number of conflicts listed on the sync/merge pages and in API 409 responses
+CONFLICTS_PREVIEW_LIMIT = 25
+
 # HTTP cookie
 COOKIE_NAME = 'active_branch'
 
 # HTTP header for API requests
 BRANCH_HEADER = 'X-NetBox-Branch'
+BRANCH_HEADER_META = HttpHeaders.to_wsgi_name(BRANCH_HEADER)
 
 # Branch actions
 BRANCH_ACTIONS = (

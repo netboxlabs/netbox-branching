@@ -1,7 +1,7 @@
 ---
 # .github/workflows/test.yml
 #
-# PR validation: lint (pre-commit + mkdocs) then test matrix. The test job is
+# PR validation: lint (pre-commit + Zensical) then test matrix. The test job is
 # gated on the lint job passing, so expensive CI minutes are spent only on
 # green code. The Python axis lists the interpreter versions this plugin
 # supports. NetBox is tested at main only: features gated on unreleased NetBox
@@ -13,10 +13,13 @@
 #   editable so its tests package resolves from the source tree.
 #
 # NetBox ref override:
-#   A PR labelled `test-against:<ref>` swaps main for that ref;
-#   workflow_dispatch takes an explicit ref. Both let a PR be validated
-#   against an unreleased NetBox branch. All three sources are resolved and
-#   validated in one step, so the checkout consumes only its output.
+#   A PR labelled `test-against:<ref>` swaps main for that ref, so a PR can be
+#   validated against an unreleased NetBox branch. The matrix ref and the
+#   label are resolved and validated in one step, so the checkout consumes
+#   only its output. There is deliberately no workflow_dispatch ref input:
+#   it would run a caller-chosen NetBox ref in the default branch's context,
+#   where it can write to the Actions cache that later runs restore (CodeQL
+#   actions/cache-poisoning).
 #
 # Sharding:
 #   Each Python version runs the suite as several shards, one runner each, so
@@ -34,13 +37,6 @@
 name: Test
 
 "on":
-  workflow_dispatch:
-    inputs:
-      netbox_ref:
-        description: 'NetBox ref to checkout (branch, tag, or commit)'
-        required: false
-        default: 'main'
-        type: string
   pull_request:
   push:
     branches: [main]
@@ -63,11 +59,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        # actions/checkout v6.0.2
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Setup Python
-        # actions/setup-python v6.2.0
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        # actions/setup-python v7.0.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
           cache: pip
@@ -75,7 +71,7 @@ jobs:
             pyproject.toml
             .github/workflows/test.yml
       - name: Install docs and lint tooling
-        # The mkdocs-build pre-commit hook shells out to the local mkdocs.
+        # The zensical-build pre-commit hook shells out to the local zensical.
         run: |
           python -m pip install --upgrade pip
           pip install pre-commit
@@ -143,24 +139,22 @@ jobs:
           --health-retries 5
     steps:
       - name: Checkout plugin
-        # actions/checkout v6.0.2
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: netbox-branching
           persist-credentials: false
 
       - name: Resolve NetBox ref
         id: netbox-ref
-        # A `test-against:<ref>` PR label, or the workflow_dispatch input,
-        # overrides main.
+        # A `test-against:<ref>` PR label overrides main.
         env:
           MATRIX_REF: ${{ matrix.netbox-ref }}
-          INPUT_REF: ${{ inputs.netbox_ref }}
           LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
-          REF="${INPUT_REF:-$MATRIX_REF}"
-          if [[ -z "$INPUT_REF" && "$MATRIX_REF" == "main" ]]; then
-            # LABELS is `null` for push / workflow_dispatch events.
+          REF="$MATRIX_REF"
+          if [[ "$MATRIX_REF" == "main" ]]; then
+            # LABELS is `null` for push events.
             OVERRIDE=$(jq -r 'if type == "array" then .[] else empty end
               | select(startswith("test-against:")) | split(":")[1]' \
               <<<"$LABELS" | head -n1)
@@ -179,8 +173,8 @@ jobs:
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout NetBox
-        # actions/checkout v6.0.2
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: netbox-community/netbox
           ref: ${{ steps.netbox-ref.outputs.ref }}
@@ -188,8 +182,8 @@ jobs:
           persist-credentials: false
 
       - name: Setup Python ${{ matrix.python-version }}
-        # actions/setup-python v6.2.0
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        # actions/setup-python v7.0.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -264,8 +258,8 @@ jobs:
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          docker exec "$POSTGRES_CONTAINER" createdb -U netbox test_netbox
-          docker exec -i "$POSTGRES_CONTAINER" pg_restore -U netbox -d test_netbox --exit-on-error \
+          docker exec "$POSTGRES_CONTAINER" createdb -U netbox test_netbox_branching
+          docker exec -i "$POSTGRES_CONTAINER" pg_restore -U netbox -d test_netbox_branching --exit-on-error \
             < "$RUNNER_TEMP/test_netbox.dump"
 
       - name: Cache the migrated test database
@@ -337,15 +331,15 @@ jobs:
       - name: Checkout plugin
         # Same path as the test job, so the absolute source paths recorded in the
         # coverage data resolve here.
-        # actions/checkout v6.0.2
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: netbox-branching
           persist-credentials: false
 
       - name: Setup Python
-        # actions/setup-python v6.2.0
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        # actions/setup-python v7.0.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.14'
 

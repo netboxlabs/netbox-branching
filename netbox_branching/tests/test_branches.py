@@ -1,23 +1,39 @@
 import re
+import uuid
 from datetime import timedelta
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.models.signals import pre_delete
-from django.test import SimpleTestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.text import slugify
 
+from dcim.models import Manufacturer, Site
+from extras.models import ConfigContext
 from extras.validators import CustomValidator
+from netbox.context_managers import event_tracking
 from netbox.plugins import get_plugin_config
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import SKIP_INDEXES
 from netbox_branching.forms import BranchForm
-from netbox_branching.models import Branch
+from netbox_branching.models import AppliedChange, Branch
 from netbox_branching.provisioning import quote_ident
-from netbox_branching.signals import post_deprovision
-from netbox_branching.tests.utils import FastTeardownTransactionTestCase, fetchall, fetchone
-from netbox_branching.utilities import BranchActionIndicator, get_tables_to_replicate
+from netbox_branching.signals import post_deprovision, post_merge, post_revert
+from netbox_branching.tests.utils import FastTeardownTransactionTestCase, fetchall, fetchone, provision_branch
+from netbox_branching.utilities import BranchActionIndicator, activate_branch, get_tables_to_replicate
 from utilities.exceptions import AbortRequest
+
+# A branchable model and one of its M2M through tables, renamed by the tests below so they're missing from main
+MISSING_TABLES = (ConfigContext._meta.db_table, ConfigContext.sites.through._meta.db_table)
+
+
+def _rename_tables(tables, suffix_from, suffix_to):
+    with connection.cursor() as cursor:
+        for table in tables:
+            cursor.execute(f'ALTER TABLE {quote_ident(table + suffix_from)} RENAME TO {quote_ident(table + suffix_to)}')
 
 
 class BranchTestCase(FastTeardownTransactionTestCase):
@@ -357,6 +373,38 @@ class BranchTestCase(FastTeardownTransactionTestCase):
 
         self._assert_branch_and_schema_intact(branch_pk, schema_name)
 
+    def _create_site(self, user, name, branch=None):
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = user
+        with activate_branch(branch), event_tracking(request):
+            Site.objects.create(name=name, slug=slugify(name))
+
+    def test_failing_post_merge_and_post_revert_receivers_disconnect_recorder(self):
+        """
+        A raising post_merge/post_revert receiver must not leave the branch recording later changes in main.
+        """
+        user = get_user_model().objects.create_user(username='testuser')
+        branch = provision_branch(user=user)
+        self._create_site(user, 'Branch Site', branch=branch)
+
+        def boom(sender, **kwargs):
+            raise RuntimeError('receiver failed')
+
+        for signal, action in ((post_merge, branch.merge), (post_revert, branch.revert)):
+            with self.subTest(signal=action.__name__):
+                applied = AppliedChange.objects.filter(branch=branch).count()
+                signal.connect(boom, sender=Branch, weak=False)
+                try:
+                    with self.assertRaisesMessage(RuntimeError, 'receiver failed'):
+                        action(user=user)
+                finally:
+                    signal.disconnect(boom, sender=Branch)
+                self.assertEqual(AppliedChange.objects.filter(branch=branch).count(), applied + 1)
+
+                self._create_site(user, f'Main Site {action.__name__}')
+                self.assertEqual(AppliedChange.objects.filter(branch=branch).count(), applied + 1)
+
     # -------------------------------------------------------------------------
     # Lifecycle action guards
     #
@@ -472,6 +520,22 @@ class BranchTestCase(FastTeardownTransactionTestCase):
             Branch.register_preaction_check(noop, 'not_a_real_action')
 
 
+class TablesToReplicateTestCase(TestCase):
+    def test_tables_missing_from_main_are_skipped(self):
+        tables = get_tables_to_replicate()
+        for table in MISSING_TABLES:
+            self.assertIn(table, tables)
+
+        _rename_tables(MISSING_TABLES, '', '_hidden')
+        with self.assertLogs('netbox_branching.utilities', level='WARNING') as cm:
+            tables = get_tables_to_replicate()
+        for table in MISSING_TABLES:
+            self.assertNotIn(table, tables)
+            self.assertIn(table, cm.output[0])
+        # The model's other M2M tables are still in main, so they're still replicated
+        self.assertIn(ConfigContext.regions.through._meta.db_table, tables)
+
+
 class BranchStatusDescriptionTestCase(SimpleTestCase):
     def test_descriptions_cover_all_statuses(self):
         # Every status choice must have a description, and vice versa.
@@ -547,6 +611,30 @@ class BranchProvisionPipelineTestCase(FastTeardownTransactionTestCase):
             missing,
             msg=f'Branch schema is missing {len(missing)} indexes that exist on main: {sorted(missing)[:5]}',
         )
+
+    def test_provision_skips_tables_missing_from_main(self):
+        """
+        A branchable model whose table doesn't exist in main (e.g. one a plugin created in an unmerged branch)
+        doesn't stop a branch from being provisioned.
+        """
+        _rename_tables(MISSING_TABLES, '', '_hidden')
+        try:
+            branch = self._track(Branch(name='MissingTables'))
+            branch.save(provision=False)
+            branch.provision(user=None)
+        finally:
+            _rename_tables(MISSING_TABLES, '_hidden', '')
+
+        branch.refresh_from_db()
+        self.assertEqual(branch.status, BranchStatusChoices.READY)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT table_name FROM information_schema.tables WHERE table_schema=%s', [branch.schema_name]
+            )
+            branch_tables = {row[0] for row in cursor.fetchall()}
+        self.assertIn(Manufacturer._meta.db_table, branch_tables)
+        for table in MISSING_TABLES:
+            self.assertNotIn(table, branch_tables)
 
     def test_provision_imports_exported_snapshot(self):
         """
@@ -731,6 +819,46 @@ class BranchProvisionPipelineTestCase(FastTeardownTransactionTestCase):
             missing,
             msg=f'Branch schema is missing {len(missing)} PK/UNIQUE/EXCLUDE constraints: {sorted(missing)[:5]}',
         )
+
+    def test_provision_preserves_generated_columns(self):
+        """
+        Generated columns must stay generated on the branch (#711): existing rows copy over and
+        rows written inside the branch get computed values rather than NULL or stale copies.
+        """
+        main_schema = get_plugin_config('netbox_branching', 'main_schema')
+        main_table = f'{quote_ident(main_schema)}.dcim_manufacturer'
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'ALTER TABLE {main_table} ADD COLUMN IF NOT EXISTS _test_upper_name text '
+                f'GENERATED ALWAYS AS (upper(name)) STORED'
+            )
+        self.addCleanup(self._drop_test_generated_column, main_table)
+        Manufacturer.objects.create(name='Existing', slug='existing')
+
+        branch = self._track(Branch(name='GeneratedColumns'))
+        branch.save(provision=False)
+        branch.provision(user=None)
+
+        with activate_branch(branch):
+            Manufacturer.objects.create(name='New', slug='new')
+            existing = Manufacturer.objects.get(slug='existing')
+            existing.name = 'Renamed'
+            existing.save()
+
+        branch_table = f'{quote_ident(branch.schema_name)}.dcim_manufacturer'
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT attgenerated FROM pg_attribute WHERE attrelid = %s::regclass AND attname = '_test_upper_name'",
+                [branch_table],
+            )
+            self.assertEqual(fetchone(cursor)[0], 's')
+            cursor.execute(f'SELECT slug, _test_upper_name FROM {branch_table} ORDER BY slug')
+            self.assertEqual(cursor.fetchall(), [('existing', 'RENAMED'), ('new', 'NEW')])
+
+    @staticmethod
+    def _drop_test_generated_column(main_table):
+        with connection.cursor() as cursor:
+            cursor.execute(f'ALTER TABLE {main_table} DROP COLUMN IF EXISTS _test_upper_name')
 
     def test_cancel_backends_does_not_disturb_caller_connection(self):
         """
