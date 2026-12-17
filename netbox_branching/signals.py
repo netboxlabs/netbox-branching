@@ -40,10 +40,14 @@ post_revert = Signal()
 #
 # kwargs:
 #   collapsed_changes — dict of CollapsedChange keyed by (app.model, pk).
-#                       Bidirectional-cycle splits also add synthetic UPDATE
-#                       entries keyed by (app.model, pk, 'update_<field>');
-#                       match object identity on key[:2]. Mutate in place;
-#                       the return value is ignored.
+#                       Synthetic UPDATEs add 3-tuple keys: (app.model, pk,
+#                       'update_<field>') restores a reference after a CREATE,
+#                       (app.model, pk, 'predelete_<field>') clears one before
+#                       a DELETE, and (app.model, pk, 'release') replays the
+#                       references the branch cleared before deleting the
+#                       object. Their last_change may be a ChangeRef rather than
+#                       an ObjectChange. Match object identity on key[:2].
+#                       Mutate in place; the return value is ignored.
 #   operation — 'merge' or 'revert'. Revert reverses the topological order
 #               after sorting, so edges added unconditionally still apply in
 #               reverse; receivers that only want their edges to influence
