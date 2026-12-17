@@ -35,7 +35,7 @@ from netbox.models import PrimaryModel
 from netbox.models.features import JobsMixin
 from netbox.plugins import get_plugin_config
 from netbox_branching.choices import BranchEventTypeChoices, BranchMergeStrategyChoices, BranchStatusChoices
-from netbox_branching.constants import BRANCH_ACTIONS, SKIP_INDEXES
+from netbox_branching.constants import BRANCH_ACTIONS, RESERVED_BRANCH_NAMES, SKIP_INDEXES
 from netbox_branching.contextvars import active_branch
 from netbox_branching.merge_strategies import get_merge_strategy
 from netbox_branching.provisioning import (
@@ -283,6 +283,16 @@ class Branch(JobsMixin, PrimaryModel):
 
     def clean(self):
         super().clean()
+
+        # Reject reserved names on create or rename; an existing branch keeping its name stays editable
+        if (
+            self.name
+            and self.name.strip().lower() in RESERVED_BRANCH_NAMES
+            and (self._state.adding or not Branch.objects.filter(pk=self.pk, name=self.name).exists())
+        ):
+            raise ValidationError(
+                {'name': _('"{name}" is a reserved name and cannot be used for a branch.').format(name=self.name)}
+            )
 
         # Enforce the maximum number of total branches
         if not self.pk and (max_branches := get_plugin_config('netbox_branching', 'max_branches')):
