@@ -13,9 +13,15 @@ surface as confusing routing errors. The tests here pin down the contracts of
 each primitive in isolation so regressions can be diagnosed quickly.
 """
 
+from unittest.mock import patch
+
+from branching_test_plugin.models import BranchedRecordSite, GlobalRecord
+from django.apps.registry import Apps
+from django.db import models
 from django.test import TestCase, override_settings
 
 from dcim.models import Site
+from extras.models import Bookmark, ConfigContext
 from netbox_branching.contextvars import active_branch
 from netbox_branching.database import BranchAwareRouter
 from netbox_branching.models import Branch
@@ -180,6 +186,52 @@ class BranchAwareRouterTestCase(TestCase):
     def test_allow_migrate_disallows_non_branchable_models(self):
         """auth.User has no 'branching' feature, so it must stay in main only."""
         self.assertFalse(self.router.allow_migrate('schema_branch_xxx', 'auth', 'user'))
+
+    def _allow_migrate_model(self, model):
+        """
+        Ask the router about a model the way router.allow_migrate_model() does, which reads any answer but False
+        (including None, for no opinion) as allowed.
+        """
+        meta = model._meta
+        return self.router.allow_migrate('schema_branch_xxx', meta.app_label, meta.model_name, model=model) is not False
+
+    def test_allow_migrate_live_models(self):
+        """
+        Asked about a live model class (as by a deletion), the router reports whether each branch holds its own copy
+        of the model's table (#778), including the through tables of a branchable model's many-to-many fields, which
+        have no ObjectType.
+        """
+        cases = (
+            (Site, True),
+            # Automatic through model of a branchable model's many-to-many field
+            (ConfigContext.sites.through, True),
+            # Explicit through model, not change-logged, of a branchable model's many-to-many field
+            (BranchedRecordSite, True),
+            (Bookmark, False),
+            # Exempt from branching in testing/configuration.py, as are the through tables of its many-to-many fields
+            (GlobalRecord, False),
+            (GlobalRecord.tenants.through, False),
+        )
+        for model, expected in cases:
+            with self.subTest(model=model._meta.label):
+                self.assertIs(self._allow_migrate_model(model), expected)
+
+    def test_allow_migrate_historical_model_uses_object_type(self):
+        """
+        A model which is not the class in the app registry (as a migration passes from its project state) is answered
+        from its ObjectType, not from the model class.
+        """
+        historical_site = type(
+            'Site',
+            (models.Model,),
+            {
+                '__module__': '__fake__',
+                'Meta': type('Meta', (), {'app_label': 'dcim', 'apps': Apps()}),
+            },
+        )
+        with patch('netbox_branching.database.model_has_branch_table') as model_has_branch_table:
+            self.assertTrue(self._allow_migrate_model(historical_site))
+        model_has_branch_table.assert_not_called()
 
 
 class BranchConnectionTrackingTestCase(TestCase):

@@ -1,13 +1,26 @@
 import warnings
 
+from django.apps import apps
 from django.db import DEFAULT_DB_ALIAS
 
 from netbox.registry import registry
 
 from .contextvars import active_branch
-from .utilities import supports_branching
+from .utilities import model_has_branch_table, supports_branching
 
 __all__ = ('BranchAwareRouter',)
+
+
+def _model_is_live(model):
+    """
+    Return True if the model is the class in the app registry, rather than a historical model from a migration's state.
+    """
+    if model is None:
+        return False
+    try:
+        return apps.get_registered_model(model._meta.app_label, model._meta.model_name) is model
+    except LookupError:
+        return False
 
 
 class BranchAwareRouter:
@@ -67,6 +80,13 @@ class BranchAwareRouter:
             # Permit migrations for the ObjectChange model
             if app_label == 'core' and model_name == 'objectchange':
                 return True
+
+            # Asked about a live model class (as by a deletion, which keeps its referential actions to the tables of
+            # this database), rather than by a migration (which passes a historical model, if any), answer from the
+            # model itself. Unlike the ObjectType check below, this also covers the through models of a branchable
+            # model's many-to-many fields, which have no ObjectType but are copied into each branch.
+            if _model_is_live(model := hints.get('model')):
+                return model_has_branch_table(model)
 
             from core.models import ObjectType
 

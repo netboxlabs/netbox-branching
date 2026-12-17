@@ -44,7 +44,17 @@ Models that represent **network inventory or topology** — devices, sites, pref
 
 If your plugin includes models in this category that happen to use `ChangeLoggingMixin`, consider registering them in `exempt_models` so they behave as global records regardless of whether a branch is active.
 
-However, there is an important constraint: **any model that has a foreign key or other relationship to a branch-aware model must itself be branch-aware.** You cannot exempt a model that references branchable data, as this would break referential integrity — a record in the global schema pointing at an object that only exists inside a branch, or vice versa.
+### Referring to Branched Objects
+
+A model which is not branched — because it is exempt, or because it does not use `ChangeLoggingMixin` — may still refer to branched objects such as devices or sites, through a foreign key, a generic foreign key, or a many-to-many field. Its rows exist only in main (so creating, editing or deleting one inside a branch takes effect in main at once), and a reference from one always means the object as it is in main:
+
+- Deleting the object it refers to inside a branch leaves the row, and its `CASCADE`, `SET_NULL` and many-to-many relations to that object, untouched in main. A `PROTECT` or `RESTRICT` reference still prevents the deletion inside the branch.
+- The row follows the object when the object is deleted in main, whether directly or by merging a branch.
+- A row cannot refer to an object which exists only in a branch until that branch has been merged.
+
+A row deleted along with an object when a branch is merged is not one of the branch's changes, so reverting the merge restores the object but not that row.
+
+The opposite direction needs more care. A branched object may refer to a row of a model which is not branched, but deleting that row (whether in main or inside a branch) applies its `CASCADE` and `SET_NULL` actions to the branched objects in main only. Copies of those objects in open branches keep referring to a row which no longer exists.
 
 ## Opting Out: `exempt_models`
 
@@ -66,8 +76,7 @@ You can also exempt all models in your plugin at once:
 exempt_models = ['my_plugin.*']
 ```
 
-!!! warning "Relational integrity"
-    A model may not be exempted if it has foreign key relationships to models for which branching _is_ supported. Branching support must be consistent across all interrelated models; otherwise, changes inside a branch can corrupt relationships in the main schema. Only exempt models that are fully isolated from branchable models.
+An exempt model may refer to branched objects; see [Referring to Branched Objects](#referring-to-branched-objects) for how such references behave.
 
 See [Configuration: `exempt_models`](./configuration.md#exempt_models) for full details.
 
