@@ -2629,6 +2629,45 @@ class BaseMergeTests(CableTestMixin):
             self.assertEqual(device.virtual_chassis_id, vc.pk)
             self.assertEqual(device.vc_position, position)
 
+    def test_merge_and_revert_release_master_then_delete_master_and_virtual_chassis(self):
+        """
+        Merge and revert a branch which clears a virtual chassis's master, removes that device from it and then
+        deletes both, so each deleted object releases a reference to the other.
+        """
+        site = Site.objects.create(name='Test Site', slug='test-site')
+        vc = VirtualChassis.objects.create(name='Test VC')
+        master = Device.objects.create(
+            name='VC Device',
+            site=site,
+            device_type=self.device_type,
+            role=self.device_role,
+            virtual_chassis=vc,
+            vc_position=1,
+        )
+        self._edit(vc, master=master)
+        branch = self._create_and_provision_branch()
+
+        with activate_branch(branch):
+            self._edit(vc, master=None)
+            self._edit(master, virtual_chassis=None, vc_position=None)
+            with event_tracking(self._make_request()):
+                Device.objects.get(pk=master.pk).delete()
+            with event_tracking(self._make_request()):
+                VirtualChassis.objects.get(pk=vc.pk).delete()
+
+        branch.merge(user=self.user, commit=True)
+
+        self.assertFalse(VirtualChassis.objects.filter(pk=vc.pk).exists())
+        self.assertFalse(Device.objects.filter(pk=master.pk).exists())
+
+        branch.revert(user=self.user, commit=True)
+
+        vc.refresh_from_db()
+        master.refresh_from_db()
+        self.assertEqual(vc.master_id, master.pk)
+        self.assertEqual(master.virtual_chassis_id, vc.pk)
+        self.assertEqual(master.vc_position, 1)
+
     def test_merge_and_revert_unrack_then_delete_device(self):
         """Merge and revert a branch which unracks a device, clearing its position and face, and then deletes it."""
         site = Site.objects.create(name='Test Site', slug='test-site')

@@ -476,12 +476,20 @@ class SquashMergeStrategy(MergeStrategy):
                     logger.debug(
                         f'    {delete_collapsed} depends on {update} (UPDATE removes FK reference before DELETE)'
                     )
-                    # The deleted object's own references are released first (a VC's master before it leaves)
+                    # The deleted object's own references are released first (a VC's master before it leaves), but two
+                    # releases referencing each other keep the order the branch made them in
                     release_key = (*ref_key, RELEASE_KEY)
-                    if release_key in updates_map and release_key != update.key:
-                        update.depends_on.add(release_key)
-                        updates_map[release_key].depended_by.add(update.key)
-                        logger.debug(f'    {update} depends on {updates_map[release_key]} (released before UPDATE)')
+                    release = updates_map.get(release_key)
+                    if release is None or release_key == update.key:
+                        continue
+                    if update.key[2:] == (RELEASE_KEY,) and (
+                        (release.last_change.time, release.last_change.pk)
+                        > (update.last_change.time, update.last_change.pk)
+                    ):
+                        continue
+                    update.depends_on.add(release_key)
+                    release.depended_by.add(update.key)
+                    logger.debug(f'    {update} depends on {release} (released before UPDATE)')
 
             # Check if UPDATE references created object in postchange_data
             # This means the UPDATE needs the CREATE to exist first
