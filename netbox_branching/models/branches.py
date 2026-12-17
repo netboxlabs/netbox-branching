@@ -57,8 +57,8 @@ from netbox_branching.utilities import (
     get_branchable_object_types,
     get_tables_to_replicate,
     is_job_abandoned,
+    model_has_branch_table,
     record_applied_change,
-    supports_branching,
 )
 from utilities.exceptions import AbortRequest, AbortTransaction
 from utilities.querysets import RestrictedQuerySet
@@ -144,8 +144,9 @@ def _fake_for_branch(migration):
     1. If the migration module sets a ``fake_on_branch`` attribute, that value is respected
        directly: ``True`` forces faking, ``False`` forces the migration to run.
     2. Otherwise, fall back to a heuristic: fake migrations whose model-specific operations
-       affect only non-branchable models. This prevents RunSQL operations from inadvertently
-       acting on the main (public) schema via the search_path.
+       affect only models which have no table in branches (see model_has_branch_table()). This
+       prevents RunSQL operations from inadvertently acting on the main (public) schema via the
+       search_path.
 
     Migrations with no model-specific operations (e.g. pure RunSQL or RunPython) are not faked
     by the heuristic, as we cannot determine their intent without executing them. Authors of
@@ -182,7 +183,7 @@ def _fake_for_branch(migration):
             # conservatively treat it as branchable and don't fake.
             logger.warning(f'Could not resolve model {migration.app_label}.{model_name}; not faking {migration}')
             return False
-        if supports_branching(model):
+        if model_has_branch_table(model):
             return False
     return has_model_operations
 

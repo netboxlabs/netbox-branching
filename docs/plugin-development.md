@@ -44,7 +44,25 @@ Models that represent **network inventory or topology** — devices, sites, pref
 
 If your plugin includes models in this category that happen to use `ChangeLoggingMixin`, consider registering them in `exempt_models` so they behave as global records regardless of whether a branch is active.
 
-However, there is an important constraint: **any model that has a foreign key or other relationship to a branch-aware model must itself be branch-aware.** You cannot exempt a model that references branchable data, as this would break referential integrity — a record in the global schema pointing at an object that only exists inside a branch, or vice versa.
+### Referring to Branched Objects
+
+A model which is not branched — because it is exempt, or because it does not use `ChangeLoggingMixin` — may still refer to branched objects such as devices or sites, through a foreign key or a many-to-many field. Its rows exist only in main, and such a reference always means the object as it is in main:
+
+- Deleting the object it refers to inside a branch leaves the row, and its `CASCADE`, `SET_NULL` and many-to-many relations to that object, untouched in main.
+- A `PROTECT` or `RESTRICT` reference to the object itself still prevents deleting it inside the branch. One that the deletion would reach only through a cascade into such a row (for example, a row which protects a row that would be deleted along with the object) is not checked until the branch is merged, where it makes the merge fail.
+- The row follows the object when the object is deleted in main, whether directly or by merging a branch.
+- A row cannot refer to an object which exists only in a branch until that branch has been merged.
+
+!!! note
+    Deleting the referenced object inside a branch leaves these rows untouched only on NetBox v4.7.8 or later. On earlier releases, the deletion's `CASCADE`, `SET_NULL` and many-to-many actions change the rows in main at once, before the branch is merged.
+
+What a merge does to these rows is not one of the branch's changes, so reverting the merge restores the object but not the rows deleted along with it, the foreign keys cleared by `SET_NULL` or `SET_DEFAULT`, or the many-to-many links removed.
+
+A generic foreign key, such as a bookmark's, has no database constraint. It may refer to an object which exists only in a branch, and is left pointing at nothing if the branch is deleted without being merged. It follows the object when the object is deleted in main only if the object's model declares a matching `GenericRelation`.
+
+Don't create rows of such a model while a branch is active. The row is written to main at once, but its change record can go to the branch, and merging the branch then replays the creation in main, where the row already exists.
+
+The opposite direction needs more care. A branched object may refer to a row of a model which is not branched, but deleting that row (whether in main or inside a branch) applies its `CASCADE` and `SET_NULL` actions to the branched objects in main only. Copies of those objects in open branches keep referring to a row which no longer exists.
 
 ## Opting Out: `exempt_models`
 
@@ -66,8 +84,7 @@ You can also exempt all models in your plugin at once:
 exempt_models = ['my_plugin.*']
 ```
 
-!!! warning "Relational integrity"
-    A model may not be exempted if it has foreign key relationships to models for which branching _is_ supported. Branching support must be consistent across all interrelated models; otherwise, changes inside a branch can corrupt relationships in the main schema. Only exempt models that are fully isolated from branchable models.
+An exempt model may refer to branched objects; see [Referring to Branched Objects](#referring-to-branched-objects) for how such references behave.
 
 See [Configuration: `exempt_models`](./configuration.md#exempt_models) for full details.
 
@@ -264,7 +281,7 @@ Since branching relies entirely on the `ObjectChange` log, anything that affects
 
 ## Database Migrations
 
-When a branch is migrated, NetBox Branching applies the same migration plan that's been applied to main, but it **fakes** (marks applied without running) any migration whose model-specific operations affect only non-branchable models. This prevents `RunSQL` and `RunPython` operations from inadvertently acting on the main schema via PostgreSQL's `search_path`.
+When a branch is migrated, NetBox Branching applies the same migration plan that's been applied to main, but it **fakes** (marks applied without running) any migration whose model-specific operations affect only models which have no table in branches: models which are not branchable, other than the through models of a branchable model's many-to-many fields. This prevents `RunSQL` and `RunPython` operations from inadvertently acting on the main schema via PostgreSQL's `search_path`.
 
 The heuristic can't always determine intent. A migration with no model-specific operations — for example, a pure `RunPython` data backfill — runs on the branch by default, because the framework can't introspect what the function does. If your migration shouldn't run on branches (or should run when the heuristic would skip it), declare `fake_on_branch` at the top of the migration module:
 
@@ -311,6 +328,9 @@ Pure schema migrations (`AddField`, `AlterField`, etc.) on branchable models don
 If a plugin is installed or upgraded after branches have been created, the existing branch schemas will **not** automatically receive the new database migrations. Branches with outstanding migrations will be flagged with the **Pending Migrations** status and can be brought up to date using the **Migrate** action; until they are migrated, they cannot be activated or merged.
 
 The recommended practice is to install or upgrade plugins before creating branches, and to merge or remove all open branches before upgrading a plugin that modifies existing models.
+
+!!! warning
+    NetBox Branching v1.2.5 and earlier did not create the table of an explicit through model which is not change-logged, on a branchable model's many-to-many field, when migrating a branch. A branch migrated that way after a plugin upgrade added such a through model has no copy of the table, so writes to that relation inside the branch, and deletions which cascade into it, reach main's table instead, and later migrations of the through model fail or act on main's table. Recreate any such branch.
 
 ### Making an Existing Model Branchable
 

@@ -232,7 +232,8 @@ jobs:
             .github/workflows/test.yml \
             pyproject.toml \
             testing/configuration.py \
-            ':(glob)netbox_branching/migrations/**')
+            ':(glob)netbox_branching/migrations/**' \
+            ':(glob)testing/branching_test_plugin/migrations/**')
           echo "hash=$(sha256sum <<< "$netbox_inputs$branching_inputs" | cut -c1-32)" >> "$GITHUB_OUTPUT"
 
       - name: Restore the migrated test database

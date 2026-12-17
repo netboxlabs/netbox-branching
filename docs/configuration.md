@@ -119,8 +119,8 @@ Default: `[]` (empty list)
 
 A list of models provided by other plugins which should be exempted from branching support. (Only models which support change logging are eligible for branching in the first place; non-change-logged models are excluded automatically.)
 
-!!! warning
-    A model may not be exempted from branching support if it has one or more relationships to models for which branching _is_ supported. Branching **must** be supported consistently for all inter-related models; otherwise, data corruption can occur. Configure this setting only if you have a specific need to disable branching for certain models provided by plugins.
+!!! note
+    An exempt model's rows exist only in main, and changes made to them inside a branch take effect in main at once. An exempt model may refer to branched objects; deleting such an object inside a branch leaves the exempt model's rows untouched until the deletion is merged (on NetBox v4.7.8 or later; on earlier releases, the deletion changes them in main at once). See [Plugin Development: Referring to Branched Objects](./plugin-development.md#referring-to-branched-objects) for how such references behave, and what to avoid while a branch is active. Configure this setting only if you have a specific need to disable branching for certain models provided by plugins.
 
 Models must be specified by app label and model name:
 
