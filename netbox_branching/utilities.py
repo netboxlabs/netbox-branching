@@ -70,6 +70,7 @@ __all__ = (
     'get_tables_to_replicate',
     'is_api_request',
     'is_job_abandoned',
+    'model_has_branch_table',
     'record_applied_change',
     'register_branching_resolver',
     'register_objectchange_field_migrator',
@@ -294,6 +295,36 @@ def supports_branching(model):
         *get_plugin_config('netbox_branching', 'exempt_models', []),
     ]
     return label not in exempt_models and wildcard_label not in exempt_models
+
+
+def _get_through_model(m2m_field):
+    """
+    Return the through model of a many-to-many field, including a TaggableManager (which is a manager, not a field).
+    """
+    if through := getattr(m2m_field, 'through', None):
+        return through
+    return m2m_field.remote_field.through
+
+
+def model_has_branch_table(model):
+    """
+    Return True if each branch schema holds its own copy of the model's table, as get_tables_to_replicate() decides
+    at provisioning: the model supports branching, or it is the through model of a many-to-many field declared on a
+    model which does.
+    """
+    meta = model._meta
+    if meta.proxy:
+        model = meta.concrete_model
+        meta = model._meta
+    if supports_branching(model):
+        return True
+    if meta.auto_created:
+        return supports_branching(meta.auto_created)
+    return any(
+        _get_through_model(field) is model and supports_branching(other)
+        for other in apps.get_models()
+        for field in other._meta.local_many_to_many
+    )
 
 
 def strip_schema_local_references(model, data):

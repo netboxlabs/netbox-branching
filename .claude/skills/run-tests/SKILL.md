@@ -26,8 +26,9 @@ This is the same command CI runs. Add `-v 2` to print each test as it executes; 
    export NETBOX_CONFIGURATION=configuration
    export PYTHONPATH="$PWD/testing"
    ```
-   A symlink into `../netbox/netbox/netbox/configuration.py` also works, but overwrites
-   whatever config that checkout already has. This config sets `PLUGINS = ['netbox_branching']`, wraps `DATABASES` with `DynamicSchemaDict`, adds `BranchAwareRouter` to `DATABASE_ROUTERS`, and points at a local Postgres + Redis on default ports (`netbox` / `netbox` / `netbox`).
+   Don't symlink it into `../netbox/netbox/netbox/configuration.py` instead: `testing/` must be on
+   `PYTHONPATH`, because the config loads the fixture plugin in `testing/branching_test_plugin/`. This config sets
+   `PLUGINS = ['netbox_branching', 'branching_test_plugin']`, wraps `DATABASES` with `DynamicSchemaDict`, adds `BranchAwareRouter` to `DATABASE_ROUTERS`, and points at a local Postgres + Redis on default ports (`netbox` / `netbox` / `netbox`).
 3. Plugin installed in editable mode with test extras:
    ```bash
    pip install -e '.[dev,test,docs]'
