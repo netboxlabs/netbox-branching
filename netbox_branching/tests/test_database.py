@@ -13,8 +13,10 @@ surface as confusing routing errors. The tests here pin down the contracts of
 each primitive in isolation so regressions can be diagnosed quickly.
 """
 
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase, override_settings
 
+from core.models import ObjectChange
 from dcim.models import Site
 from netbox_branching.backends import SchemaBranchingBackend
 from netbox_branching.contextvars import active_branch
@@ -227,6 +229,37 @@ class BranchAwareRouterTestCase(TestCase):
         self._activate(self.branch)
         self.assertIsNone(self.router.db_for_write(Site))
         self.assertIsNone(self.router.db_for_read(Site))
+
+    def test_model_no_branch_holds_is_routed_to_main_from_a_branch_object(self):
+        """
+        Without an opinion, Django follows the related object's own database, which for an
+        object loaded from a branch only reaches main's rows if the backend falls through.
+        """
+        site = Site(name='Site 1')
+        site._state.db = self.branch_alias
+
+        for activate in (False, True):
+            if activate:
+                self._activate(self.branch)
+            with self.subTest(active=activate):
+                self.assertEqual(self.router.db_for_read(ContentType, instance=site), 'default')
+                self.assertEqual(self.router.db_for_write(ContentType, instance=site), 'default')
+
+    def test_rows_a_branch_holds_follow_a_branch_object(self):
+        site = Site(name='Site 1')
+        site._state.db = self.branch_alias
+
+        # A branched model, its many-to-many table and the changelog, with no branch active.
+        for model in (Site, Site.asns.through, ObjectChange):
+            with self.subTest(model=model._meta.label):
+                self.assertIsNone(self.router.db_for_read(model, instance=site))
+                self.assertIsNone(self.router.db_for_write(model, instance=site))
+
+    def test_object_from_main_gives_no_opinion(self):
+        site = Site(name='Site 1')
+        site._state.db = 'default'
+
+        self.assertIsNone(self.router.db_for_read(ContentType, instance=site))
 
     def test_object_change_always_routes_to_active_branch(self):
         """
