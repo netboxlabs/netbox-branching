@@ -107,6 +107,7 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │       ├── test_events.py
 │       ├── test_filtersets.py
 │       ├── test_iterative_merge.py
+│       ├── test_non_branched_models.py
 │       ├── test_pk_allocation.py
 │       ├── test_query.py
 │       ├── test_related_models.py
@@ -301,6 +302,7 @@ against a NetBox 4.8.0 checkout, so every core migration they depend on exists a
 | `test_events.py` | `BranchEvent` creation |
 | `test_filtersets.py` | Filterset functionality |
 | `test_iterative_merge.py` | Iterative merge strategy (comprehensive) |
+| `test_non_branched_models.py` | Branch references to, and reads of, non-branched rows main gained after provisioning |
 | `test_pk_allocation.py` | Primary keys of objects created in a branch |
 | `test_query.py` | Branch-aware query routing |
 | `test_related_models.py` | Related model handling across schemas |
