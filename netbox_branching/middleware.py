@@ -4,6 +4,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.http import HttpResponseBadRequest, HttpResponseRedirect
 from django.utils.translation import gettext as _
 
+from .choices import BranchStatusChoices
 from .constants import COOKIE_NAME, EXEMPT_PATHS, QUERY_PARAM
 from .utilities import BranchNotReady, get_active_branch, is_api_request
 
@@ -41,6 +42,15 @@ class BranchMiddleware:
                 samesite=settings.SESSION_COOKIE_SAMESITE,
             )
 
+    @staticmethod
+    def _branch_still_working(schema_id):
+        """
+        Return True if the branch with the given schema ID exists and may yet become ready.
+        """
+        from .models import Branch
+
+        return Branch.objects.filter(schema_id=schema_id, status__in=BranchStatusChoices.WORKING).exists()
+
     def __call__(self, request):
 
         # Skip branch activation for exempt paths
@@ -56,10 +66,13 @@ class BranchMiddleware:
             return HttpResponseBadRequest(_('Selected branch is not ready.'))
         request.active_branch = branch
 
-        # A cookie present with no branch active is stale (e.g. the branch was archived or merged since
-        # it was set). Drop it from the request too: a background job queued from this request copies
-        # its cookies, and would fail on a branch the user had already fallen back to main from.
-        stale_cookie = not branch and request.COOKIES.pop(COOKIE_NAME, None) is not None
+        # A cookie present with no branch active is stale (e.g. the branch was archived, merged or is syncing)
+        stale_cookie = not branch and COOKIE_NAME in request.COOKIES
+
+        # A job queued from this request copies its cookies: drop a branch that is gone for good so the job
+        # runs in main, but keep one that is only unready (e.g. syncing) so the job fails instead.
+        if stale_cookie and not self._branch_still_working(request.COOKIES[COOKIE_NAME]):
+            del request.COOKIES[COOKIE_NAME]
 
         response = self.get_response(request)
 

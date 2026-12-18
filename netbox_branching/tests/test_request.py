@@ -494,6 +494,28 @@ class RequestTestCase(TestCase):
         with ActiveBranchContextManager(copied['request']):
             Site.objects.exists()
 
+    def test_middleware_keeps_unready_cookie_on_request(self):
+        """
+        A cookie naming a branch that is only unready (e.g. syncing) reaches a job queued from the
+        request, so the job fails rather than running in main.
+        """
+        branch = Branch.objects.first()
+        Branch.objects.filter(pk=branch.pk).update(status=BranchStatusChoices.SYNCING)
+        copied = {}
+
+        def get_response(request):
+            copied['request'] = copy_safe_request(request)
+            return HttpResponse()
+
+        request = RequestFactory().post(reverse('home'))
+        request.user = self.user
+        request.COOKIES[COOKIE_NAME] = branch.schema_id
+        BranchMiddleware(get_response)(request)
+
+        self.assertEqual(copied['request'].COOKIES.get(COOKIE_NAME), branch.schema_id)
+        with self.assertRaisesMessage(AbortRequest, 'is not ready for use (status: syncing)'):
+            ActiveBranchContextManager(copied['request'])
+
     def test_middleware_keeps_valid_cookie_on_request(self):
         branch = Branch.objects.first()
         copied = {}
