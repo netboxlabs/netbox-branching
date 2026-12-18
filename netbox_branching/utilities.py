@@ -11,7 +11,7 @@ from django.apps import apps
 from django.contrib import messages
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import connection, connections
+from django.db import DEFAULT_DB_ALIAS, connection, connections
 from django.db.models import ForeignKey, ManyToManyField, UniqueConstraint
 from django.db.utils import ConnectionDoesNotExist
 from django.urls import reverse
@@ -135,6 +135,10 @@ class DynamicSchemaDict(dict):
         if no backend claims it — either because there is no backend to resolve, or
         because the configured one owns the alias but declines to configure it.
         """
+        # Main's own entry is never a branch's. Answering it without the backend also keeps
+        # it readable while settings are still loading, before the backend can be resolved.
+        if alias == DEFAULT_DB_ALIAS:
+            return None
         backend = self._branching_backend()
         if backend is None or not backend.owns_connection_alias(alias):
             return None
@@ -231,9 +235,6 @@ def register_objectchange_field_migrator(migrator):
     Signature: ``migrator(model, data) -> dict | None``.  Returning a dict
     replaces ``data`` for subsequent processing; returning ``None`` defers to
     the next registered migrator.  The first non-``None`` return wins.
-
-    Internal extension point.  Not part of the public plugin API and subject
-    to change without notice; external plugins should not rely on it.
     """
     if not callable(migrator):
         raise TypeError('ObjectChange field migrator must be callable')

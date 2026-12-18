@@ -16,7 +16,7 @@ here, follow this document.
 
 ## Repository Overview
 
-`netbox-branching` is a NetBox plugin that adds git-like branching to the network source-of-truth platform. Each branch is an isolated PostgreSQL schema copy of the database; users make changes within a branch and merge back to the main schema. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_branching`, mounted at `/branching/`). Requires PostgreSQL (schema isolation), Redis (background jobs), and NetBox 4.7.0+. The supported NetBox version range is declared by `min_version` / `max_version` in `netbox_branching/__init__.py` and summarised per release in `COMPATIBILITY.md`; check those rather than relying on a version quoted here.
+`netbox-branching` is a NetBox plugin that adds git-like branching to the network source-of-truth platform. Each branch is an isolated PostgreSQL schema copy of the database; users make changes within a branch and merge back to the main schema. It is owned by NetBox Labs and runs inside NetBox as a Django app (`netbox_branching`, mounted at `/branching/`). Requires PostgreSQL (schema isolation), Redis (background jobs), and NetBox 4.8.0+. The supported NetBox version range is declared by `min_version` / `max_version` in `netbox_branching/__init__.py` and summarised per release in `COMPATIBILITY.md`; check those rather than relying on a version quoted here.
 
 ## Tech Stack
 
@@ -50,6 +50,7 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │   ├── middleware.py          — BranchMiddleware: per-request branch context activation.
 │   ├── navigation.py          — Plugin menu definition.
 │   ├── object_actions.py      — ObjectAction subclasses for object-level buttons (branch operations).
+│   ├── pk_allocation.py       — Primary key allocator for objects created in a branch.
 │   ├── search.py              — SearchIndex registrations.
 │   ├── signal_receivers.py    — Django signal handlers (post_save, pre_delete, etc.).
 │   ├── signals.py             — Pre/post branch operation signals (pre_sync, post_merge, etc.).
@@ -106,6 +107,7 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │       ├── test_events.py
 │       ├── test_filtersets.py
 │       ├── test_iterative_merge.py
+│       ├── test_pk_allocation.py
 │       ├── test_query.py
 │       ├── test_related_models.py
 │       ├── test_request.py
@@ -145,9 +147,11 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 
 The isolation *mechanism* lives behind a pluggable seam (`backends/`); everything above it — change tracking, merge strategies, status transitions, signals — is backend-agnostic.
 
-- **`BranchingBackend`** (`backends/base.py`): The ABC. Four abstract methods (`provision`, `deprovision`, `get_connection_alias`, `get_connection_config`) plus overridable defaults, notably `owns_connection_alias`, `routes_model`, `allow_migrate`, `get_pending_migrations`, `apply_migrations`, `validate_configuration`, `get_detail_fields` and `get_api_fields`. Subclasses also declare a `connection_alias_prefix`. Its docstring states the four invariants an implementation must satisfy (global PK allocation, empty changelog on a fresh branch, exempt-model visibility, and branch identity assigned at provisioning time — `provision()` must assign `Branch.backend_id`).
+- **`BranchingBackend`** (`backends/base.py`): The ABC. Four abstract methods (`provision`, `deprovision`, `get_connection_alias`, `get_connection_config`) plus overridable defaults, notably `owns_connection_alias`, `routes_model`, `allow_migrate`, `allocate_pks`, `get_pending_migrations`, `apply_migrations`, `validate_configuration`, `get_detail_fields` and `get_api_fields`. Subclasses also declare a `connection_alias_prefix`. Its docstring states the four invariants an implementation must satisfy (global PK allocation, empty changelog on a fresh branch, exempt-model visibility, and branch identity assigned at provisioning time — `provision()` must assign `Branch.backend_id`).
 - **`get_branching_backend()`** (`backends/__init__.py`): Resolves `PLUGINS_CONFIG['netbox_branching']['backend']`, caching one instance per import path and clearing the cache on Django's `setting_changed`.
 - **`SchemaBranchingBackend`** (`backends/schema.py`): The default and only shipped backend. Gives each branch its own PostgreSQL schema (e.g. `branch_abc123`) populated by replicating main's branchable tables, addressed by a `schema_<schema name>` connection alias whose `search_path` is `<branch>,<main>`. `generate_branch_id()` mints the short random identifier that names the schema; the 63-byte PostgreSQL identifier limit is enforced in `provision()`.
+
+`pk_allocation.py` registers a NetBox primary key allocator (`allocate_branch_pks`) which hands every object the ORM inserts over a branch connection to `backend.allocate_pks()`. The default draws the key from main's sequence for the table, which upholds global PK allocation for any table a branch shares with main, including ones created after provisioning.
 
 Two components sit on top of the seam and must be configured in the host NetBox instance:
 
@@ -265,7 +269,7 @@ The `testing/configuration.py` sets `PLUGINS = ['netbox_branching']`, configures
 
 After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`
 (`testing/configuration.py` sets `DEVELOPER = True`, which NetBox requires for it). Generate migrations
-against a NetBox 4.7.0 checkout, so every core migration they depend on exists at the declared floor.
+against a NetBox 4.8.0 checkout, so every core migration they depend on exists at the declared floor.
 
 ## Testing
 
@@ -297,6 +301,7 @@ against a NetBox 4.7.0 checkout, so every core migration they depend on exists a
 | `test_events.py` | `BranchEvent` creation |
 | `test_filtersets.py` | Filterset functionality |
 | `test_iterative_merge.py` | Iterative merge strategy (comprehensive) |
+| `test_pk_allocation.py` | Primary keys of objects created in a branch |
 | `test_query.py` | Branch-aware query routing |
 | `test_related_models.py` | Related model handling across schemas |
 | `test_request.py` | Request-level branch context |

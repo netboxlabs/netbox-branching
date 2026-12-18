@@ -808,7 +808,7 @@ class Branch(JobsMixin, PrimaryModel):
                 f"{entry['object_repr']} to main's synced state"
             )
 
-    def _handle_sync_delete(self, change, branchable_models, user, logger, request_id=None):
+    def _handle_sync_delete(self, change, branchable_labels, user, logger, request_id=None):
         """
         Apply a DELETE change to the branch schema and record ObjectChange entries for any
         branch-originated objects that are cascade-deleted as a side effect.
@@ -817,9 +817,12 @@ class Branch(JobsMixin, PrimaryModel):
         exist only in the branch (no record in main) are cascade-deleted at the DB level with
         no corresponding changelog entry. This method captures those deletions via a temporary
         pre_delete signal handler and writes a synthetic DELETE ObjectChange for each one.
+
+        Models are matched by label (``app_label.model``), not by class: a plugin that builds
+        its model classes at runtime may delete through a class built after the sync started.
         """
-        cascade_targets = {}  # keyed by (model, pk) to deduplicate repeated pre_delete signals
-        primary_model = change.changed_object_type.model_class()
+        cascade_targets = {}  # keyed by (model label, pk) to deduplicate repeated pre_delete signals
+        primary_label = '.'.join(change.changed_object_type.natural_key())
         primary_pk = change.changed_object_id
 
         def _capture_cascade(
@@ -827,16 +830,17 @@ class Branch(JobsMixin, PrimaryModel):
             instance,
             using,
             _conn=self.connection_name,
-            _primary_model=primary_model,
+            _primary_label=primary_label,
             _primary_pk=primary_pk,
             _targets=cascade_targets,
             **kwargs,
         ):
-            if using != _conn or (sender is _primary_model and instance.pk == _primary_pk):
+            label = sender._meta.label_lower
+            if using != _conn or (label == _primary_label and instance.pk == _primary_pk):
                 return
-            if sender not in branchable_models:
+            if label not in branchable_labels:
                 return
-            key = (sender, instance.pk)
+            key = (label, instance.pk)
             if key in _targets:
                 return
             if not sender.objects.using(DEFAULT_DB_ALIAS).filter(pk=instance.pk).exists():
@@ -926,7 +930,7 @@ class Branch(JobsMixin, PrimaryModel):
                 transaction.atomic(using=self.connection_name),
             ):
                 models = set()
-                branchable_models = {ct.model_class() for ct in get_branchable_object_types()}
+                branchable_labels = {f'{ot.app_label}.{ot.model}' for ot in get_branchable_object_types()}
 
                 # Pre-fetch the set of objects the branch has touched so _apply_sync_update
                 # can do an in-memory check instead of a per-change ChangeDiff.exists() query.
@@ -949,7 +953,7 @@ class Branch(JobsMixin, PrimaryModel):
                     models.add(model_class)
                     if change.action == ObjectChangeActionChoices.ACTION_DELETE:
                         cascade_models = self._handle_sync_delete(
-                            change, branchable_models, user, logger, request_id=request_id
+                            change, branchable_labels, user, logger, request_id=request_id
                         )
                         models.update(cascade_models)
                         # A buffered synthetic UPDATE is invalidated by a later DELETE.
