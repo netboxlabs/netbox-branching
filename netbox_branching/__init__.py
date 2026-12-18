@@ -23,12 +23,12 @@ class AppConfig(PluginConfig):
     author = __author__
     author_email = __email__
     base_url = 'branching'
-    min_version = '4.7.0'
-    max_version = '4.7.99'
+    min_version = '4.8.0'
+    max_version = '4.8.99'
 
     # Remember to update COMPATIBILITY.md when modifying the minimum/maximum supported NetBox versions.
-    # NetBox 4.7 replaced django-mptt with a PostgreSQL ltree implementation and moved ltree/denorm
-    # maintenance into database triggers; branch provisioning replicates those triggers, so 4.7 is required.
+    # NetBox 4.8 added the primary key allocator hook, which gives objects created in a branch primary keys
+    # that main and other branches won't hand out; see pk_allocation.py.
 
     middleware = ('netbox_branching.middleware.BranchMiddleware',)
     default_settings = {
@@ -77,9 +77,12 @@ class AppConfig(PluginConfig):
         super().ready()
         from django.core.signals import request_finished, request_started
 
+        from netbox.models import register_pk_allocator
+
         from . import constants, events, jobs, search, signal_receivers, webhook_callbacks  # noqa: F401
         from .backends import get_branching_backend
         from .models import Branch
+        from .pk_allocation import allocate_branch_pks
         from .utilities import close_old_branch_connections
 
         # Validate backend_config up front. get_config() cannot raise on a malformed one —
@@ -130,6 +133,9 @@ class AppConfig(PluginConfig):
 
         # Register the "branching" model feature
         register_model_feature('branching', supports_branching)
+
+        # Give objects created in a branch primary keys that neither main nor another branch hands out
+        register_pk_allocator(allocate_branch_pks)
 
         # Validate & register configured branch action validators
         for action in BRANCH_ACTIONS:

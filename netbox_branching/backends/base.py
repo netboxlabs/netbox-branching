@@ -28,6 +28,27 @@ logger = logging.getLogger('netbox_branching.backends')
 # The plugin configuration parameter holding backend-specific configuration.
 BACKEND_CONFIG_PARAM = 'backend_config'
 
+# Draws primary keys from the sequence behind a table's primary key column on main. Unlike
+# pg_get_serial_sequence(), a table or column main doesn't have returns no rows instead of
+# raising, which would abort main's open transaction. The caller quotes the table name.
+_NEXTVAL = """
+    WITH seq AS MATERIALIZED (
+        SELECT c.oid::regclass AS name
+        FROM pg_depend d
+        JOIN pg_class c ON c.oid = d.objid AND c.relkind = 'S'
+        JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+        WHERE d.classid = 'pg_class'::regclass
+          AND d.refclassid = 'pg_class'::regclass
+          AND d.deptype IN ('a', 'i')
+          AND d.refobjid = to_regclass(%(table)s)
+          AND a.attname = %(column)s
+        -- One sequence, as pg_get_serial_sequence() gives: the identity's, if there are two.
+        ORDER BY d.deptype = 'i' DESC
+        LIMIT 1
+    )
+    SELECT nextval(seq.name) FROM seq, generate_series(1, %(count)s)
+"""
+
 # Process-local registry of per-branch connection parameters, keyed by connection
 # alias. Mirrors the _branch_connections_tracker pattern in utilities.py:
 # thread_critical=False so the mapping is shared by coroutines running in the same
@@ -74,7 +95,10 @@ class BranchingBackend(ABC):
     1. **Global primary key allocation.** Merge and revert replay each
        ``ObjectChange.changed_object_id`` verbatim against main, so the primary
        key of an object created within a branch must not collide with a primary
-       key allocated in main or in a sibling branch.
+       key allocated in main or in a sibling branch. ``allocate_pks()`` upholds
+       this for every object the ORM inserts into a branch, including into a
+       table the branch gained after provisioning. Rows inserted any other way
+       (raw SQL, a column default) are the backend's to cover.
 
     2. **Empty changelog on a fresh branch.** ``Branch.get_unmerged_changes()``
        treats every ``core.ObjectChange`` row visible on the branch connection as
@@ -82,12 +106,13 @@ class BranchingBackend(ABC):
        therefore truncate that table as part of provisioning; otherwise the first
        merge will replay main's entire change history.
 
-    3. **Exempt-model visibility.** Models which do not support branching
+    3. **Non-branched models stay current.** Models which do not support branching
        (``auth.User``, ``contenttypes``, ``core.*``, the plugin's own models) are
-       routed to main by ``routes_model()``, but a join issued on the branch
-       connection resolves against whatever *that* connection can see. A backend
-       whose branch holds a point-in-time copy of those tables accepts display
-       staleness there.
+       routed to main by ``routes_model()``, but a branched table may point at one, and
+       both a join and a related-object lookup from a branch object run on the branch
+       connection. That connection must therefore see those tables as main has them
+       now, and must not enforce a foreign key against an older copy of them: a branch
+       has to accept, and read back, an owner or user main gained after provisioning.
 
     4. **Branch identity is assigned at provisioning time.** A ``Branch`` row
        exists in status ``NEW`` with ``backend_id`` unset; ``provision()`` is what
@@ -131,6 +156,11 @@ class BranchingBackend(ABC):
     # at startup; see check_deprecated_config(). A backend with no such history — which
     # is every backend but the one shipped here — leaves this empty.
     legacy_config_params = ()
+
+    # Tables whose primary keys allocate_pks() leaves to the branch's own database: the
+    # migration recorder's bookkeeping, which each dataset keeps for itself and no merge
+    # replays.
+    pk_allocation_exempt_tables = frozenset({'django_migrations'})
 
     #
     # Logging
@@ -403,6 +433,33 @@ class BranchingBackend(ABC):
             ):
                 return False
         return None
+
+    def allocate_pks(self, model, count, using):
+        """
+        Return ``count`` primary keys for new ``model`` objects about to be inserted over
+        the branch connection ``using``, or None to leave them to the branch's database.
+
+        Called for every object the ORM inserts into a branch which has no primary key yet
+        (see ``pk_allocation.py``). The default draws the keys from main's sequence for the
+        model's table, over main's connection, so none of them can be handed out again by
+        main or by another branch. A table main doesn't have keeps numbering from the branch's
+        own sequence; whatever creates it in main at merge must continue main's sequence
+        past the ids the branch used.
+
+        ``model`` may be a historical model built from migration state, so only its table
+        and primary key column are read.
+        """
+        table = model._meta.db_table
+        if table in self.pk_allocation_exempt_tables:
+            return None
+        connection = connections[DEFAULT_DB_ALIAS]
+        with connection.cursor() as cursor:
+            cursor.execute(
+                _NEXTVAL,
+                {'table': connection.ops.quote_name(table), 'column': model._meta.pk.column, 'count': count},
+            )
+            pks = [row[0] for row in cursor.fetchall()]
+        return pks or None
 
     #
     # Migrations

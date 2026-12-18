@@ -10,11 +10,15 @@ Unlike merge, there are no different strategies for sync — changes are always
 applied iteratively in chronological order.
 """
 
+import logging
 import uuid
+from unittest import mock
 
+from django.apps.registry import Apps
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.db import connections
+from django.db import connections, models
+from django.db.models.signals import pre_delete
 from django.test import RequestFactory
 from django.urls import reverse
 from django.utils.dateparse import parse_datetime
@@ -1725,3 +1729,34 @@ class SyncTestCase(CableTestMixin, FastTeardownTransactionTestCase):
                 Site.objects.filter(slug='pending-site-dryrun').exists(),
                 msg='commit=False must not persist the synced change into the branch schema',
             )
+
+    def test_sync_delete_records_cascade_through_another_class_of_a_model(self):
+        """
+        A plugin that builds model classes at runtime may delete a branch's object through a
+        class built after the sync started. The cascade is recorded all the same, as the
+        model is recognised by its label.
+        """
+        branch = provision_branch(user=self.user)
+
+        class Meta:
+            app_label = 'dcim'
+            apps = Apps()
+            db_table = Site._meta.db_table
+
+        rebuilt_site = type('Site', (models.Model,), {'__module__': Site.__module__, 'Meta': Meta})
+        instance = rebuilt_site(pk=424242)
+
+        # A replayed deletion of a region which cascades to a site only the branch has
+        change = mock.Mock(changed_object_type=ContentType.objects.get_for_model(Region), changed_object_id=1)
+        change.apply.side_effect = lambda *args, **kwargs: pre_delete.send(
+            sender=rebuilt_site, instance=instance, using=branch.connection_name
+        )
+
+        branch._handle_sync_delete(change, {'dcim.region', 'dcim.site'}, self.user, logging.getLogger(__name__))
+
+        recorded = CoreObjectChange.objects.using(branch.connection_name).filter(
+            changed_object_type=ContentType.objects.get_for_model(Site),
+            changed_object_id=424242,
+            action='delete',
+        )
+        self.assertEqual(recorded.count(), 1)

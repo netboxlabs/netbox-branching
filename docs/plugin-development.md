@@ -225,6 +225,14 @@ The `action` argument must be one of `sync`, `merge`, `migrate`, `revert`, or `a
 !!! note
     Validators registered programmatically are equivalent to those registered via configuration. Both approaches are supported; use whichever fits your plugin's architecture.
 
+## Reaching a Branch's Data
+
+A branch's data may be a schema in main's database or a separate database, depending on the configured [backend](#branching-backends), so don't address it by schema name from main's connection. `Branch.schema_name`, `Branch.schema_id` and the root-level `main_schema` lookup from earlier releases are gone. Use these instead:
+
+- `activate_branch(branch)` from `netbox_branching.utilities`, to run ORM queries in the branch.
+- `Branch.connection_name`, the Django connection alias for the branch: `Model.objects.using(branch.connection_name)` or `connections[branch.connection_name]`. On that connection `current_schema()` is where the branch's own tables are.
+- `Branch.provisioned`, to tell whether the branch has any data to connect to.
+
 ## Lifecycle Signals
 
 The plugin exposes pre- and post-event Django signals for every branch lifecycle operation. These provide a low-friction integration point for plugins that need to react to branch state changes — for example, to update an external ticketing system, refresh a cache, or audit who merged what.
@@ -253,12 +261,39 @@ def on_branch_merged(sender, branch, user, **kwargs):
     ...
 ```
 
+### Ordering Squash Merges
+
+A squash merge collapses a branch's changes to one per object, then orders them so that an object exists before anything that references it. It finds references by walking each model's foreign keys and generic foreign keys. A plugin whose objects reference each other some other way can add its own ordering constraints by connecting to `squash_dependency_graph_built`, which is sent once the built-in graph is complete:
+
+```python
+from django.dispatch import receiver
+from netbox_branching.signals import squash_dependency_graph_built
+
+@receiver(squash_dependency_graph_built)
+def add_my_dependencies(sender, collapsed_changes, operation, **kwargs):
+    for key, change in collapsed_changes.items():
+        ...
+```
+
+`collapsed_changes` maps each key to its collapsed change, and `operation` is `'merge'` or `'revert'`. A receiver may read these attributes of a collapsed change:
+
+| Attribute | Value |
+|---|---|
+| `key` | `('app_label.model', object_id)` |
+| `model_class` | The object's model class, or `None` if it isn't registered yet |
+| `final_action` | The net action, whose `.value` is `'create'`, `'update'` or `'delete'` |
+| `prechange_data`, `postchange_data` | The object's serialized data before the first change and after the last |
+| `depends_on`, `depended_by` | Sets of keys; this change is applied after those in `depends_on` |
+
+To make change `a` wait for change `b`, add `b.key` to `a.depends_on` and `a.key` to `b.depended_by`. A revert applies the same graph in reverse, so an edge added for both operations orders the revert too; use `operation` for an edge that only one of them needs.
+
 ## Changelog Considerations
 
 Since branching relies entirely on the `ObjectChange` log, anything that affects how your models serialize or emit changes will also affect how they behave in branches.
 
 - If you override `serialize_object()` on your model, ensure it produces a stable, complete representation — the branch merge machinery uses this data to reconstruct and apply changes.
 - Avoid side effects in model `save()` or `delete()` methods that are not captured by `ObjectChange`, as those side effects will not be replayed during a merge.
+- If your plugin renames a field after change records were written with the old name, register a migrator with `netbox_branching.utilities.register_objectchange_field_migrator()`. It is called as `migrator(model, data)` with a change record's data before the data is applied or compared, and returns the data with its keys renamed, or `None` for a model it doesn't handle.
 - If your model's `save()` maintains dependent objects (as NetBox's `Cable` maintains its `CablePath` records), implement NetBox's `update_dependent_objects()` hook on the model. A merge applies a create with a raw save, which bypasses `save()` entirely; the hook is called once every change has been applied, so the related objects your model derives from are all in place by then.
 - If your plugin mutates branchable objects outside of NetBox's standard views/viewsets (e.g. in a background job or signal receiver), call `obj.snapshot()` before saving. See [Programmatic Modifications](./best-practices.md#programmatic-modifications-scripts-shells-and-custom-code) in the Best Practices guide for why this matters in a branch context.
 
@@ -343,6 +378,7 @@ The rest have useful defaults and only need overriding for specific needs:
 | `get_pending_migrations(branch)` | Asks Django's migration executor on the branch's connection what it would still apply |
 | `apply_migrations(branch, progress_callback=None)` | Builds the executor, short-circuits an empty plan, and runs it under `activate_branch()` |
 | `run_migration_plan(branch, executor, targets, plan)` | `executor.migrate(targets)` |
+| `allocate_pks(model, count, using)` | Draws `count` primary keys from main's sequence for the model's table, or returns `None` if main has no such table |
 | `validate_configuration()` | Asserts the host requirements below; **call `super()`** if you add your own |
 | `get_detail_fields(branch)` | No rows; override to add `(label, value)` rows to the branch detail page |
 | `get_api_fields(branch)` | An empty dict; override to report the same facts as the branch's `backend_details` in the REST API |
@@ -511,11 +547,11 @@ API clients may rely on the keys, so keep them stable and untranslated, and retu
 
 These are requirements of the surrounding machinery, not of any particular storage mechanism:
 
-1. **Global primary key allocation.** Merge and revert replay each `ObjectChange.changed_object_id` verbatim against main, so the primary key of an object created within a branch must not collide with one allocated in main or in a sibling branch. `SchemaBranchingBackend` satisfies this by pointing each branch table's `id` default at main's sequence. A backend whose branches own independent sequences must partition the ID space between them.
+1. **Global primary key allocation.** Merge and revert replay each `ObjectChange.changed_object_id` verbatim against main, so the primary key of an object created within a branch must not collide with one allocated in main or in a sibling branch. The plugin upholds this for every object the ORM inserts into a branch: it registers a NetBox primary key allocator which calls the backend's `allocate_pks(model, count, using)`, and the default draws the keys from main's sequence for the model's table. That covers tables a branch gains after provisioning too, such as one created by a migration or by a plugin that builds tables at runtime. A table only the branch has keeps its own sequence, so whatever creates that table in main when the branch is merged must continue main's sequence past the ids the branch used. Rows inserted any other way (raw SQL, a column default) are the backend's to cover: `SchemaBranchingBackend` also points each provisioned table's `id` default at main's sequence.
 
 2. **Empty changelog on a fresh branch.** Every `core.ObjectChange` row visible on the branch connection is treated as an unmerged branch change. A backend that copies main wholesale must truncate that table during provisioning; otherwise the first merge replays main's entire change history.
 
-3. **Exempt-model visibility.** Non-branchable models (`auth.User`, `contenttypes`, `core.*`, the plugin's own models) are routed to main by `routes_model()`, but a join issued on the branch connection resolves against whatever *that* connection can see. A backend whose branch holds a point-in-time copy of those tables accepts display staleness there. Authentication and object permissions always evaluate against main, because those queries are routed there.
+3. **Non-branched models stay current.** Non-branchable models (`auth.User`, `contenttypes`, `core.*`, the plugin's own models) are routed to main by `routes_model()`, but a branched table may point at one, and joins and related-object lookups from a branch object run on the branch connection. That connection must see those tables as main has them now, and must not enforce a foreign key against an older copy: a branch has to accept, and read back, an owner or user main gained after provisioning. Authentication and object permissions always evaluate against main, because those queries are routed there.
 
 4. **Branch identity is assigned at provisioning time.** A `Branch` row exists in status "new" with `backend_id` unset; `provision()` is what gives the branch an identifier. Nothing may address the branch's dataset before then, and UI or API code which reads a branch's identifier must tolerate its absence. Note that the identifier outlives the dataset — it survives deprovisioning, and a failed `provision()` leaves behind whatever it had already assigned — so code asking whether a branch can be connected to must test `Branch.provisioned`, never `backend_id`. `Branch.ready`, which gates branch activation, tests it too: a branch in status "ready" whose dataset has gone missing cannot be activated.
 

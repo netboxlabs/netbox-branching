@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest import mock
 
 from django.test import SimpleTestCase, TestCase, override_settings
 
@@ -64,6 +65,16 @@ class MigrationSchemaConfigTestCase(SimpleTestCase):
 
 @override_settings(PLUGINS_CONFIG=DEFAULT_HOST_CONFIG)
 class DynamicSchemaDictTestCase(TestCase):
+    def test_default_entry_is_read_without_the_backend(self):
+        """
+        Main's entry must be readable before the backend can be resolved, as when a settings
+        module reads DATABASES['default'] while it is still loading.
+        """
+        databases = DynamicSchemaDict({'default': {'NAME': 'netbox'}})
+        with mock.patch.object(DynamicSchemaDict, '_branching_backend', side_effect=AssertionError):
+            self.assertEqual(databases['default'], {'NAME': 'netbox'})
+            self.assertIn('default', databases)
+
     def test_preserves_database_options(self):
         databases = DynamicSchemaDict(
             {
