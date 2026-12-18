@@ -192,12 +192,7 @@ class NonBranchedReferencesTestCase(NonBranchedModelsTestCase):
 
 
 class NonBranchedReadsTestCase(NonBranchedModelsTestCase):
-    """
-    A query on the branch connection that reaches a non-branched table sees what main has.
-
-    Stricter than the backend contract, which lets a backend holding a point-in-time copy
-    of these tables show stale data: such a backend fails here.
-    """
+    """A query on the branch connection that reaches a non-branched table sees what main has."""
 
     def test_late_rows_are_visible_on_the_branch_connection(self):
         for label, row in self.late.items():

@@ -106,12 +106,13 @@ class BranchingBackend(ABC):
        therefore truncate that table as part of provisioning; otherwise the first
        merge will replay main's entire change history.
 
-    3. **Exempt-model visibility.** Models which do not support branching
+    3. **Non-branched models stay current.** Models which do not support branching
        (``auth.User``, ``contenttypes``, ``core.*``, the plugin's own models) are
-       routed to main by ``routes_model()``, but a join issued on the branch
-       connection resolves against whatever *that* connection can see. A backend
-       whose branch holds a point-in-time copy of those tables accepts display
-       staleness there.
+       routed to main by ``routes_model()``, but a branched table may point at one, and
+       both a join and a related-object lookup from a branch object run on the branch
+       connection. That connection must therefore see those tables as main has them
+       now, and must not enforce a foreign key against an older copy of them: a branch
+       has to accept, and read back, an owner or user main gained after provisioning.
 
     4. **Branch identity is assigned at provisioning time.** A ``Branch`` row
        exists in status ``NEW`` with ``backend_id`` unset; ``provision()`` is what
