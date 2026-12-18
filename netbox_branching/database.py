@@ -1,14 +1,9 @@
 import warnings
 
-from django.db import DEFAULT_DB_ALIAS
-
 from netbox.registry import registry
 
 from .backends import get_branching_backend
 from .contextvars import active_branch
-from .utilities import supports_branching
-
-OBJECTCHANGE_LABEL = 'core.ObjectChange'
 
 __all__ = ('BranchAwareRouter',)
 
@@ -40,39 +35,14 @@ class BranchAwareRouter:
         # routes this model to the branch rather than to main
         if branch := active_branch.get():
             if not self.backend.routes_model(model, branch):
-                return self._get_main(model, **hints)
+                return None
             return self._get_connection(branch)
-        return self._get_main(model, **hints)
-
-    def _get_main(self, model, instance=None, **hints):
-        # With no opinion from a router, Django follows the related object's own database.
-        # For one loaded from a branch that is the branch's connection, which only reaches
-        # main's rows for a model no branch holds if the backend happens to fall through.
-        db = getattr(getattr(instance, '_state', None), 'db', None)
-        if db is None or not self.backend.owns_connection_alias(db) or self._held_by_branches(model):
-            return None
-        return DEFAULT_DB_ALIAS
-
-    @staticmethod
-    def _held_by_branches(model):
-        """
-        Whether branches hold their own rows for the model: a branched model, the changelog,
-        or the many-to-many table of a branched model.
-        """
-        if supports_branching(model) or model._meta.label == OBJECTCHANGE_LABEL:
-            return True
-        related = {field.related_model for field in model._meta.fields if field.related_model}
-        return any(
-            m2m.remote_field.through is model
-            for owner in related
-            if not isinstance(owner, str) and supports_branching(owner)
-            for m2m in owner._meta.local_many_to_many
-        )
+        return None
 
     def db_for_read(self, model, **hints):
 
         # Always use the active branch (if any) when retrieving changelog records
-        if model._meta.label == OBJECTCHANGE_LABEL:
+        if model._meta.label == 'core.ObjectChange':
             if branch := active_branch.get():
                 return self._get_connection(branch)
             return None
