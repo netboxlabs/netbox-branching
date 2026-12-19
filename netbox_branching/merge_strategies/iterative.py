@@ -30,7 +30,9 @@ class IterativeMergeStrategy(MergeStrategy):
         # Unique values handed between objects within one request are freed first, as the source did
         changes = list(changes)
         releaser = UniqueValueReleaser(changes, per_request=True)
+        superseded = self._get_superseded_fields(branch)
         for index, change in enumerate(changes):
+            change.skip_fields = superseded.get((change.changed_object_type_id, change.changed_object_id), ())
             model_class = change.changed_object_type.model_class()
             models.add(model_class)
             if change.action != ObjectChangeActionChoices.ACTION_DELETE:
@@ -60,7 +62,9 @@ class IterativeMergeStrategy(MergeStrategy):
         # Undo each change from the Branch
         changes = list(changes)
         releaser = UniqueValueReleaser(changes, reverse=True, per_request=True)
+        superseded = self._get_superseded_fields(branch)
         for index, change in enumerate(changes):
+            change.skip_fields = superseded.get((change.changed_object_type_id, change.changed_object_id), ())
             model_class = change.changed_object_type.model_class()
             models.add(model_class)
             if change.action != ObjectChangeActionChoices.ACTION_CREATE:

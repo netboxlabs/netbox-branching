@@ -75,6 +75,8 @@ class ObjectChange(ObjectChange_):
 
     # Set by the squash strategy, see get_merge_data()
     replay_fields = ()
+    # Set by the merge strategies: fields left to main, see ChangeDiff.get_superseded_fields()
+    skip_fields = ()
     # Set by UniqueValueReleaser: {field name: value} NULLed in the row before this change replays
     released_values = None
 
@@ -106,6 +108,7 @@ class ObjectChange(ObjectChange_):
         Fields in ``replay_fields`` are written from the target snapshot even when net unchanged, since a side effect
         replayed earlier may have reset them; dicts are left to the nested diff to preserve sibling keys. (#688)
         Counter cache fields are dropped; the destination's counter signals maintain them.
+        Fields in ``skip_fields`` are dropped too, unless UniqueValueReleaser NULLed them in the destination.
         """
         source, target = self.prechange_data_clean, self.postchange_data_clean
         if reverse:
@@ -114,7 +117,19 @@ class ObjectChange(ObjectChange_):
         for field in self.replay_fields:
             if field not in data and field in target and not isinstance(target[field], dict):
                 data[field] = target[field]
+        if skip := set(self.skip_fields) - set(self.released_values or ()):
+            data = {k: v for k, v in data.items() if k not in skip}
         return strip_counter_cache_fields(self.changed_object_type.model_class(), data)
+
+    def _get_update_data(self, logger, reverse=False):
+        """
+        Return get_merge_data(), or None if skip_fields left nothing to write, so the object isn't saved unchanged.
+        """
+        data = self.get_merge_data(reverse=reverse)
+        if data or self.released_values or not self.skip_fields:
+            return data
+        logger.debug(f'Skipping change {self.pk}: main has since changed every field it sets')
+        return None
 
     def apply(self, branch, using=DEFAULT_DB_ALIAS, logger=None, skip_missing=False):
         """
@@ -174,7 +189,8 @@ class ObjectChange(ObjectChange_):
                 logger.debug(f'Updating {model._meta.verbose_name} {instance}')
                 # Use a deletion-aware payload (pre -> post) rather than diff()['post'],
                 # which cannot represent removed nested JSON keys. (#592)
-                update_object(instance, self.get_merge_data(), using=using, released_values=self.released_values)
+                if (data := self._get_update_data(logger)) is not None:
+                    update_object(instance, data, using=using, released_values=self.released_values)
             except model.DoesNotExist:
                 if skip_missing:
                     logger.debug(f'{model._meta.verbose_name} ID {self.changed_object_id} already deleted; skipping')
@@ -216,9 +232,8 @@ class ObjectChange(ObjectChange_):
         elif self.action == ObjectChangeActionChoices.ACTION_UPDATE:
             instance = model.objects.using(using).get(pk=self.changed_object_id)
             # Reverse direction (post -> pre); keys the branch added are removed. (#592)
-            update_object(
-                instance, self.get_merge_data(reverse=True), using=using, released_values=self.released_values
-            )
+            if (data := self._get_update_data(logger, reverse=True)) is not None:
+                update_object(instance, data, using=using, released_values=self.released_values)
 
         # Restoring a deleted object
         elif self.action == ObjectChangeActionChoices.ACTION_DELETE:
@@ -279,8 +294,6 @@ class ChangeDiff(models.Model):
     modified = models.JSONField(blank=True, null=True)
     current = models.JSONField(blank=True, null=True)
     conflicts = ArrayField(base_field=models.CharField(max_length=100), editable=False, blank=True, null=True)
-    # Fields changed by any of the branch's changes to the object, even ones later changed back
-    touched_fields = ArrayField(base_field=models.CharField(max_length=100), editable=False, blank=True, null=True)
 
     objects = RestrictedQuerySet.as_manager()
 
@@ -355,11 +368,30 @@ class ChangeDiff(models.Model):
             return None
         return obj.get_absolute_url()
 
+    def get_superseded_fields(self):
+        """
+        Return the fields the branch left net unchanged but main has since changed. Merge and revert leave these
+        to main: replaying the branch's intermediate changes to them would overwrite main's edit for no net effect.
+        """
+        if self.action != ObjectChangeActionChoices.ACTION_UPDATE or not self.original or not self.current:
+            return frozenset()
+        modified = self.modified or {}
+        fields = {
+            k
+            for k, v in self.original.items()
+            if k in modified and k in self.current and v == modified[k] and v != self.current[k]
+        }
+        if not fields:
+            return frozenset()
+        # A change may carry a field under its recorded or its migrated name
+        migrated = resolve_objectchange_field_migration(self.object_type.model_class(), dict.fromkeys(fields))
+        return frozenset(fields | set(migrated))
+
     def _update_conflicts(self):
         """
         Record any conflicting changes between the modified and current object data.
 
-        ``original``, ``modified``, ``current`` and ``touched_fields`` are each passed through any
+        ``original``, ``modified``, and ``current`` are each passed through any
         registered ObjectChange field migrators before comparison so that a
         rename in one snapshot doesn't appear as a divergent key set.  Models
         without a registered migrator are compared as-is. Counter cache fields
@@ -380,20 +412,14 @@ class ChangeDiff(models.Model):
             original, modified, current = (strip_counter_cache_fields(model, d) for d in (original, modified, current))
         conflicts = None
         if self.action == ObjectChangeActionChoices.ACTION_UPDATE:
-            # Merge replays every branch change, so a field changed and changed back still writes to main
-            # Touched names were recorded when each change was made, so migrate them like the snapshots
-            touched = set(self.touched_fields or ())
-            if touched:
-                touched = set(resolve_objectchange_field_migration(model, dict.fromkeys(touched)))
-            changed = {k for k, v in original.items() if k in touched or v != modified.get(k)}
             if current is None:
                 # Object was deleted in main; all branch modifications are in conflict
-                conflicts = [k for k in original if k in changed]
+                conflicts = [k for k, v in original.items() if v != modified.get(k)]
             else:
                 conflicts = [
                     k
                     for k, v in original.items()
-                    if k in changed and v != current.get(k) and modified.get(k) != current.get(k)
+                    if v != modified.get(k) and v != current.get(k) and modified.get(k) != current.get(k)
                 ]
         elif self.action == ObjectChangeActionChoices.ACTION_DELETE:
             if current is None:

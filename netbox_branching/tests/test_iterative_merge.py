@@ -2,6 +2,7 @@
 Tests for Branch merge functionality with common base class and iterative merge strategy.
 """
 
+import contextlib
 import hashlib
 import unittest.mock
 import uuid
@@ -310,11 +311,53 @@ class BaseMergeTests(CableTestMixin):
         site = Site.objects.get(id=site_id)
         self.assertEqual(site.custom_field_data['jsoncf'], original)
 
+    def _edit_site(self, request, site, branch=None, **values):
+        """Apply each of ``values`` to the site as a logged change, in the branch if given."""
+        with activate_branch(branch) if branch else contextlib.nullcontext(), event_tracking(request):
+            site = Site.objects.get(pk=site.pk)
+            site.snapshot()
+            for name, value in values.items():
+                setattr(site, name, value)
+            site.save()
+
     def test_merge_and_revert_round_tripped_field(self):
         """
-        A field the branch changed and changed back is still written on merge and on revert, overwriting
-        what main set in the meantime: both strategies replay what the branch did, not only its net effect.
-        Squash does this by remembering the fields each collapsed UPDATE touched. Refs: #688
+        A field the branch changed and changed back keeps what main set in the meantime, on merge and on
+        revert, without a conflict: the branch's net change to it is nothing. Fields the branch did change
+        in the same requests are still merged and reverted.
+        """
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1', description='original', status='active')
+        branch = self._create_and_provision_branch()
+
+        self._edit_site(request, site, branch, description='branch', status='planned')
+        self._edit_site(request, site, branch, description='original')
+        self._edit_site(request, site, description='main before merge')
+
+        diff = ChangeDiff.objects.get(branch=branch, object_id=site.pk)
+        self.assertIsNone(diff.conflicts)
+        self.assertEqual(diff.get_superseded_fields(), {'description'})
+
+        branch.merge(user=self.user, commit=True)
+        site.refresh_from_db()
+        self.assertEqual(site.description, 'main before merge')
+        self.assertEqual(site.status, 'planned')
+
+        self._edit_site(request, site, description='main after merge')
+
+        branch.refresh_from_db()
+        branch.revert(user=self.user, commit=True)
+        site.refresh_from_db()
+        self.assertEqual(site.description, 'main after merge')
+        self.assertEqual(site.status, 'active')
+
+    def test_merge_round_tripped_field_alone_leaves_main_untouched(self):
+        """
+        When the round-tripped field is all the branch changed, merge and revert write nothing to the object.
         """
         request = RequestFactory().get(reverse('home'))
         request.id = uuid.uuid4()
@@ -324,31 +367,47 @@ class BaseMergeTests(CableTestMixin):
             site = Site.objects.create(name='Site 1', slug='site-1', description='original')
         branch = self._create_and_provision_branch()
 
-        with activate_branch(branch), event_tracking(request):
-            for description in ('branch', 'original'):
-                site = Site.objects.get(pk=site.pk)
-                site.snapshot()
-                site.description = description
-                site.save()
+        self._edit_site(request, site, branch, description='branch')
+        self._edit_site(request, site, branch, description='original')
+        self._edit_site(request, site, description='main')
 
-        with event_tracking(request):
-            site = Site.objects.get(pk=site.pk)
-            site.snapshot()
-            site.description = 'main before merge'
-            site.save()
+        changes = ObjectChange.objects.filter(
+            changed_object_type=ContentType.objects.get_for_model(Site), changed_object_id=site.pk
+        )
+        change_count = changes.count()
 
         branch.merge(user=self.user, commit=True)
-        self.assertEqual(Site.objects.get(pk=site.pk).description, 'original')
-
-        with event_tracking(request):
-            site = Site.objects.get(pk=site.pk)
-            site.snapshot()
-            site.description = 'main after merge'
-            site.save()
+        self.assertEqual(Site.objects.get(pk=site.pk).description, 'main')
 
         branch.refresh_from_db()
         branch.revert(user=self.user, commit=True)
-        self.assertEqual(Site.objects.get(pk=site.pk).description, 'original')
+        self.assertEqual(Site.objects.get(pk=site.pk).description, 'main')
+        self.assertEqual(changes.count(), change_count)
+
+    def test_merge_keeps_main_edit_made_after_sync(self):
+        """
+        Merge replays the change sync records for main's edit, but must not write it over a later main edit
+        to the same field.
+        """
+        request = RequestFactory().get(reverse('home'))
+        request.id = uuid.uuid4()
+        request.user = self.user
+
+        with event_tracking(request):
+            site = Site.objects.create(name='Site 1', slug='site-1', description='original', status='active')
+        branch = self._create_and_provision_branch()
+
+        self._edit_site(request, site, branch, status='planned')
+        self._edit_site(request, site, description='main 1')
+        branch.sync(user=self.user, commit=True)
+        self._edit_site(request, site, description='main 2')
+
+        branch.refresh_from_db()
+        self.assertIsNone(ChangeDiff.objects.get(branch=branch, object_id=site.pk).conflicts)
+        branch.merge(user=self.user, commit=True)
+        site.refresh_from_db()
+        self.assertEqual(site.description, 'main 2')
+        self.assertEqual(site.status, 'planned')
 
     def test_merge_round_tripped_json_key_keeps_main_sibling(self):
         """

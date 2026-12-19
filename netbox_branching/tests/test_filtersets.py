@@ -214,7 +214,7 @@ class ChangeDiffFilterSetTestCase(TestCase, BaseFilterSetTests):
     queryset = ChangeDiff.objects.all()
     filterset = ChangeDiffFilterSet
 
-    ignore_fields = ('object_repr', 'original', 'modified', 'current', 'conflicts', 'touched_fields')
+    ignore_fields = ('object_repr', 'original', 'modified', 'current', 'conflicts')
 
     @classmethod
     def setUpTestData(cls):
