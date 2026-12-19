@@ -3,6 +3,7 @@ import json
 import logging
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, cached_property
 
@@ -51,6 +52,9 @@ RQ_PENDING_STATUSES = ('queued', 'deferred', 'scheduled')
 # DATABASES.keys() is static. Memory overhead is negligible (string references only).
 _branch_connections_tracker = Local(thread_critical=False)
 
+# The table-naming migration operation being applied to a branch, and its from_state (see tracking_model_operations())
+_model_operation = ContextVar('model_operation', default=(None, None))
+
 __all__ = (
     'DELETED',
     'ActiveBranchContextManager',
@@ -72,13 +76,16 @@ __all__ = (
     'get_tables_to_replicate',
     'is_api_request',
     'is_job_abandoned',
+    'is_removed_model',
     'record_applied_change',
     'register_branching_resolver',
     'register_objectchange_field_migrator',
+    'removed_model_in_branch',
     'resolve_changes_summary',
     'strip_schema_local_references',
     'supports_branching',
     'track_branch_connection',
+    'tracking_model_operations',
     'update_object',
 )
 
@@ -244,6 +251,72 @@ def register_branching_resolver(resolver):
     if not callable(resolver):
         raise TypeError('Branching resolver must be callable')
     _branching_resolvers.append(resolver)
+
+
+def is_removed_model(model):
+    """
+    Return True if the given model is a historical (migration state) model with no counterpart in the live app registry,
+    from an app which has branchable models. A removed model in any other app stays on main, like the rest of its app.
+    """
+    from django.apps import apps as live_apps
+
+    # ModelState.render() sets this module on every historical model
+    if model.__module__ != '__fake__':
+        return False
+    try:
+        live_apps.get_model(model._meta.app_label, model._meta.model_name)
+    except LookupError:
+        return get_branchable_object_types().filter(app_label=model._meta.app_label).exists()
+    return False
+
+
+@contextmanager
+def tracking_model_operations():
+    """
+    Expose the running table-naming operation (create, rename or table change) and its from_state to
+    removed_model_in_branch(), which needs them to tell where a removed model's table is.
+    """
+    from django.db.migrations.operations import AlterModelTable, CreateModel, RenameModel
+
+    def wrap(original):
+        def database_forwards(self, app_label, schema_editor, from_state, to_state):
+            token = _model_operation.set((self, from_state))
+            try:
+                return original(self, app_label, schema_editor, from_state, to_state)
+            finally:
+                _model_operation.reset(token)
+
+        return database_forwards
+
+    originals = {cls: cls.database_forwards for cls in (CreateModel, RenameModel, AlterModelTable)}
+    for cls, original in originals.items():
+        cls.database_forwards = wrap(original)
+    try:
+        yield
+    finally:
+        for cls, original in originals.items():
+            cls.database_forwards = original
+
+
+def removed_model_in_branch(model, connection_name, schema_name):
+    """
+    Return True if a removed model (see is_removed_model()) is being created in the branch, or its table currently
+    exists in the branch schema (e.g. created by an earlier operation, or copied there when the branch was provisioned).
+    """
+    from django.db.migrations.operations import CreateModel, RenameModel
+
+    operation, from_state = _model_operation.get()
+    if isinstance(operation, CreateModel):
+        return True
+    if operation is not None:
+        # A rename or table change asks about the new model; its table still has the old name
+        old_name = operation.old_name if isinstance(operation, RenameModel) else operation.name
+        model = from_state.apps.get_model(model._meta.app_label, old_name)
+    with connections[connection_name].cursor() as cursor:
+        cursor.execute(
+            'SELECT 1 FROM pg_tables WHERE schemaname = %s AND tablename = %s', [schema_name, model._meta.db_table]
+        )
+        return cursor.fetchone() is not None
 
 
 def supports_branching(model):

@@ -59,6 +59,7 @@ from netbox_branching.utilities import (
     is_job_abandoned,
     record_applied_change,
     supports_branching,
+    tracking_model_operations,
 )
 from utilities.exceptions import AbortRequest, AbortTransaction
 from utilities.querysets import RestrictedQuerySet
@@ -134,6 +135,35 @@ def _branch_isolated_runsql(branch_schema, main_schema):
         yield
     finally:
         RunSQL.database_forwards = original
+
+
+def _schema_tables(connection, schema_name):
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT tablename FROM pg_tables WHERE schemaname = %s', [schema_name])
+        return {row[0] for row in cursor.fetchall()}
+
+
+def _drop_removed_model_tables(connection, branch_schema, main_schema, tables_before):
+    """
+    Drop removed-model tables which a branch migration created but never dropped, e.g. because the migration deleting
+    the model was faked. Main has dropped them, and a leftover could collide with a recreated model or hold an FK
+    blocking main from dropping a table.
+    """
+    logger = logging.getLogger('netbox_branching.branch.migrate')
+    live_tables = {model._meta.db_table for model in apps.get_models(include_auto_created=True)}
+    leftovers = (
+        _schema_tables(connection, branch_schema)
+        - tables_before
+        - live_tables
+        - _schema_tables(connection, main_schema)
+    )
+    if leftovers:
+        logger.info(f'Dropping tables of removed models left in the branch: {", ".join(sorted(leftovers))}')
+        tables = ', '.join(
+            f'{connection.ops.quote_name(branch_schema)}.{connection.ops.quote_name(t)}' for t in leftovers
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(f'DROP TABLE {tables}')
 
 
 def _fake_for_branch(migration):
@@ -1090,17 +1120,23 @@ class Branch(JobsMixin, PrimaryModel):
         main_schema = get_plugin_config('netbox_branching', 'main_schema')
         if plan := executor.migration_plan(targets):
             try:
+                # Apply each migration individually, faking those that only affect
+                # non-branchable models to prevent RunSQL from inadvertently operating
+                # on the main schema via the search_path. See GitHub issue #423.
+                fakes = {m: _fake_for_branch(m) for m, _ in plan}
                 # Activate the branch so that any ORM queries inside data migrations
                 # (RunPython) route to the branch schema rather than main. Without this,
                 # historical-model queries fall through the BranchAwareRouter to the default
                 # connection and read from main, which may have already been migrated past
                 # columns the branch's pending migration still depends on.
-                with activate_branch(self), _branch_isolated_runsql(self.schema_name, main_schema):
-                    # Apply each migration individually, faking those that only affect
-                    # non-branchable models to prevent RunSQL from inadvertently operating
-                    # on the main schema via the search_path. See GitHub issue #423.
+                tables_before = _schema_tables(connection, self.schema_name)
+                with (
+                    activate_branch(self),
+                    _branch_isolated_runsql(self.schema_name, main_schema),
+                    tracking_model_operations(),
+                ):
                     full_plan = executor.migration_plan(executor.loader.graph.leaf_nodes(), clean_start=True)
-                    migrations_to_run = {m for m, _ in plan}
+                    migrations_to_run = set(fakes)
                     # _create_project_state is a private Django API (MigrationExecutor). It builds
                     # the current ProjectState from all applied migrations, which apply_migration
                     # requires as its starting point. There is no public equivalent as of Django 5.x.
@@ -1109,13 +1145,14 @@ class Branch(JobsMixin, PrimaryModel):
                         if not migrations_to_run:
                             break
                         if migration in migrations_to_run:
-                            fake = _fake_for_branch(migration)
+                            fake = fakes[migration]
                             state = executor.apply_migration(state, migration, fake=fake)
                             if fake:
                                 # apply_migration() doesn't advance the state when faking, leaving
                                 # later data migrations with stale historical models. (#617)
                                 state = migration.mutate_state(state, preserve=False)
                             migrations_to_run.remove(migration)
+                _drop_removed_model_tables(connection, self.schema_name, main_schema, tables_before)
             except Exception as e:
                 if err_message := str(e):
                     logger.error(err_message)
