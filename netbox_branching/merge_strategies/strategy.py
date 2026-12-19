@@ -4,6 +4,8 @@ from abc import ABC, abstractmethod
 from django.db import DEFAULT_DB_ALIAS
 from mptt.models import MPTTModel
 
+from core.choices import ObjectChangeActionChoices
+
 __all__ = (
     'MergeStrategy',
     'get_merge_strategy',
@@ -44,6 +46,20 @@ class MergeStrategy(ABC):
             logger: Logger instance for logging
             user: User who initiated the revert
         """
+
+    @staticmethod
+    def _get_superseded_fields(branch):
+        """
+        Map (content type ID, object ID) to the fields of each object which merge and revert must leave to main.
+        """
+        from netbox_branching.models import ChangeDiff
+
+        diffs = ChangeDiff.objects.filter(branch=branch, action=ObjectChangeActionChoices.ACTION_UPDATE)
+        superseded = {}
+        for diff in diffs.select_related('object_type').iterator(chunk_size=500):
+            if fields := diff.get_superseded_fields():
+                superseded[diff.object_type_id, diff.object_id] = fields
+        return superseded
 
     def _update_dependent_objects(self, pks_by_model, logger):
         """

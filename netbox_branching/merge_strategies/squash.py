@@ -302,6 +302,10 @@ class SquashMergeStrategy(MergeStrategy):
         # Collapsing spans requests, so unique values handed between objects are freed across the whole merge
         dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
         releaser = UniqueValueReleaser(dummy_changes)
+        superseded = self._get_superseded_fields(branch)
+        for dummy_change in dummy_changes:
+            key = (dummy_change.changed_object_type_id, dummy_change.changed_object_id)
+            dummy_change.skip_fields = superseded.get(key, ())
         for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
@@ -364,6 +368,10 @@ class SquashMergeStrategy(MergeStrategy):
         restored_pks_by_model = {}
         dummy_changes = [collapsed.generate_object_change() for collapsed in ordered_changes]
         releaser = UniqueValueReleaser(dummy_changes, reverse=True)
+        superseded = self._get_superseded_fields(branch)
+        for dummy_change in dummy_changes:
+            key = (dummy_change.changed_object_type_id, dummy_change.changed_object_id)
+            dummy_change.skip_fields = superseded.get(key, ())
         for i, (collapsed, dummy_change) in enumerate(zip(ordered_changes, dummy_changes, strict=True), 1):
             model_class = collapsed.model_class
             models.add(model_class)
