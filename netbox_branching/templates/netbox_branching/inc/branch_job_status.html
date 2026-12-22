@@ -1,0 +1,13 @@
+{% load i18n %}
+{% url 'plugins:netbox_branching:branch_job-status' pk=object.pk as status_url %}
+<div class="alert alert-info d-flex align-items-center"
+     role="status"
+     hx-get="{{ status_url }}?job={{ active_job.pk }}"
+     hx-trigger="every 5s"
+     hx-swap="outerHTML"
+     hx-on::response-error="this.remove()">
+  <div class="spinner-border spinner-border-sm me-3" aria-hidden="true"></div>
+  <div>
+    {% blocktrans with url=active_job.get_absolute_url name=active_job.name status=active_job.get_status_display|lower %}The <a href="{{ url }}" class="alert-link">{{ name }}</a> job is {{ status }}. This page will refresh when it finishes.{% endblocktrans %}
+  </div>
+</div>

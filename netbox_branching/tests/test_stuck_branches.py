@@ -19,15 +19,12 @@ synthesised rather than executed, since the whole point is a job which never ran
 """
 
 import re
-import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import django_rq
 from django.contrib.auth import get_user_model
-from django.contrib.contenttypes.models import ContentType
-from django.db import connections
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -36,7 +33,6 @@ from rq.job import JobStatus
 
 from core.choices import JobStatusChoices
 from core.models import Job
-from netbox.constants import RQ_QUEUE_DEFAULT
 from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.jobs import (
     MergeBranchJob,
@@ -48,10 +44,10 @@ from netbox_branching.jobs import (
     get_job_class_for_status,
 )
 from netbox_branching.models import Branch
+from netbox_branching.tests.utils import BranchConnectionCleanupMixin, make_branch, make_job
 from netbox_branching.utilities import (
     RQ_JOB_MISSING,
     _get_rq_job_status,
-    _get_tracked_branch_aliases,
     is_job_abandoned,
 )
 from users.models import Token
@@ -68,51 +64,6 @@ RECOVERY_CONFIG = {
         'auto_recover_stuck_branches': True,
     }
 }
-
-
-def make_job(
-    branch,
-    name,
-    status=JobStatusChoices.STATUS_RUNNING,
-    started_ago=timedelta(minutes=5),
-    queue_name=RQ_QUEUE_DEFAULT,
-):
-    """
-    Create a Job record attached to `branch`, as a branch operation would. `queue_name` is the queue
-    NetBox records at enqueue time; pass '' to model a job recorded before that field existed.
-    """
-    return Job.objects.create(
-        object_type=ContentType.objects.get_for_model(Branch),
-        object_id=branch.pk,
-        name=name,
-        status=status,
-        started=timezone.now() - started_ago if status != JobStatusChoices.STATUS_PENDING else None,
-        job_id=uuid.uuid4(),
-        queue_name=queue_name,
-    )
-
-
-def make_branch(name, status):
-    branch = Branch(name=name, status=status)
-    branch.save(provision=False)
-    return branch
-
-
-class BranchConnectionCleanupMixin:
-    """
-    None of the branches here are provisioned, so anything which reaches into a branch's own schema
-    — rendering the branch view, which checks it for pending migrations — opens a connection whose
-    search_path names a schema that does not exist. That connection uses its own alias, so it is
-    covered neither by TestCase's transaction nor by its teardown; left open, it is handed to
-    whichever test runs next and fails it with "relation ... does not exist". Close them here.
-    """
-
-    def tearDown(self):
-        super().tearDown()
-        aliases = _get_tracked_branch_aliases()
-        for alias in list(aliases):
-            connections[alias].close()
-        aliases.clear()
 
 
 class IsJobAbandonedTestCase(BranchConnectionCleanupMixin, TestCase):
