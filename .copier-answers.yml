@@ -14,7 +14,7 @@ forms_layout: type_files
 github_org: netboxlabs
 layout_style: custom
 models_layout: subpackage
-netbox_max_version: 4.7.99
+netbox_max_version: 4.8.99
 netbox_min_version: 4.7.0
 netbox_test_max_ref: v4.7.5
 netbox_test_min_ref: v4.7.0

@@ -172,7 +172,7 @@ requires and migration handling.
   `pre-commit run --all-files` locally before pushing.
 - **Supported Python:** Keep changes compatible with the versions tested
   in CI (currently 3.12, 3.13, 3.14).
-- **Supported NetBox:** 4.7.0 to 4.7.99
+- **Supported NetBox:** 4.7.0 to 4.8.99
   (matches the `PluginConfig` declaration in
   `netbox_branching/__init__.py`).
 - **Django:** 6.1 (matches the supported NetBox runtime).

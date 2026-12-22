@@ -4,8 +4,9 @@
 # PR validation: lint (pre-commit + Zensical) then test matrix. The test job is
 # gated on the lint job passing, so expensive CI minutes are spent only on
 # green code. The Python axis lists the interpreter versions this plugin
-# supports. NetBox is tested at main only: features gated on unreleased NetBox
-# changes would fail against a pinned release.
+# supports. NetBox is tested at main, plus feature on the oldest Python only, and
+# never at a pinned release: features gated on unreleased NetBox changes would
+# fail against one.
 #
 # Test config:
 #   testing/configuration.py is loaded via NETBOX_CONFIGURATION + PYTHONPATH
@@ -103,7 +104,15 @@ jobs:
         python-version: ['3.12', '3.13', '3.14']
         netbox-ref:
           - 'main'
+          # The next minor release, currently 4.8. Fails once feature moves past max_version.
+          - 'feature'
         shard: [merge-squash, merge-iterative, rest]
+        exclude:
+          # The full Python axis applies to main only.
+          - netbox-ref: 'feature'
+            python-version: '3.13'
+          - netbox-ref: 'feature'
+            python-version: '3.14'
         include:
           - coverage: false
           # Collect coverage once, on the newest Python against NetBox main.
