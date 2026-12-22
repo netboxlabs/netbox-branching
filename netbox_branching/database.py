@@ -1,11 +1,12 @@
 import warnings
 
+from django.apps import apps
 from django.db import DEFAULT_DB_ALIAS
 
 from netbox.registry import registry
 
 from .contextvars import active_branch
-from .utilities import supports_branching
+from .utilities import model_has_branch_table, supports_branching
 
 __all__ = ('BranchAwareRouter',)
 
@@ -68,6 +69,20 @@ class BranchAwareRouter:
             if app_label == 'core' and model_name == 'objectchange':
                 return True
 
+            # Answer from the model's class in the app registry, both for a deletion (which keeps its referential
+            # actions to the tables of this database) and for a migration (which passes a historical model, if any),
+            # so that migrating a branch creates exactly the tables a deletion in it expects. Unlike an ObjectType
+            # check, this covers the through models of a branchable model's many-to-many fields, which have no
+            # ObjectType but are copied into each branch. Return None rather than True for such a model, so that any
+            # router listed after this one can still exclude it.
+            try:
+                model = apps.get_registered_model(app_label, model_name)
+            except LookupError:
+                model = None
+            if model is not None:
+                return None if model_has_branch_table(model) else False
+
+            # The model no longer exists (e.g. a later migration removes it): answer from its ObjectType
             from core.models import ObjectType
 
             if (

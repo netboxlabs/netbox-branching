@@ -88,6 +88,7 @@ ignore = [
     "mkdocs.yml",
     "scripts/*.py",
     "testing/configuration.py",
+    "testing/branching_test_plugin/**",
     # Per-view query-count baseline: test-only tooling, not distribution content.
     "netbox_branching/tests/query_counts.json",
     "uv.lock",

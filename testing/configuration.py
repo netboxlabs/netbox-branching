@@ -29,7 +29,17 @@ DATABASE_ROUTERS = [
 
 PLUGINS = [
     'netbox_branching',
+    # Fixture models for the test suite (testing/branching_test_plugin)
+    'branching_test_plugin',
 ]
+
+PLUGINS_CONFIG = {
+    'netbox_branching': {
+        'exempt_models': [
+            'branching_test_plugin.globalrecord',
+        ],
+    },
+}
 
 REDIS = {
     # Not NetBox's default 0 and 1, so tests never share queues or cache with a NetBox that uses them.

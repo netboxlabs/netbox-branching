@@ -113,7 +113,8 @@ Defer all version pins to `pyproject.toml` and `netbox_branching/__init__.py`.
 │   ├── development/           — Contributing (includes CONTRIBUTING.md) and releasing guides.
 │   └── releases.md            — Change log.
 ├── testing/
-│   └── configuration.py       — NetBox config used by the test workflow.
+│   ├── branching_test_plugin/ — Test-only plugin with fixture models (one exempt, one branched); never packaged.
+│   └── configuration.py       — NetBox config used by the test workflow; loads branching_test_plugin.
 ├── scripts/                   — Packaging verification scripts run by release.yaml.
 │   ├── verify_release_tag.py  — Tag ↔ pyproject ↔ AppConfig ↔ wheel version consistency.
 │   └── verify_wheel_contents.py — Wheel ships templates/migrations, not tests or bytecode.
@@ -239,14 +240,14 @@ NetBox plugins must run inside a NetBox checkout. The reproducible setup mirrors
    export NETBOX_CONFIGURATION=configuration
    export PYTHONPATH="$PWD/netbox-branching/testing"
    ```
-   (Symlinking the file into `netbox/netbox/netbox/configuration.py` also works, but it overwrites
-   whatever configuration that checkout already has.)
+   Don't symlink the file into `netbox/netbox/netbox/configuration.py` instead: `testing/` must be on
+   `PYTHONPATH`, because the configuration loads the fixture plugin in `testing/branching_test_plugin/`.
 3. Install NetBox's requirements: `pip install -r netbox/requirements.txt`
 4. Install this plugin in editable mode: `pip install -e '.[dev,test,docs]'`
 5. Provision PostgreSQL (`netbox` / `netbox` / `netbox`) and Redis on localhost (default ports)
 6. Run migrations and start the dev server
 
-The `testing/configuration.py` sets `PLUGINS = ['netbox_branching']`, configures `DATABASES` as a `DynamicSchemaDict`, and adds `BranchAwareRouter` to `DATABASE_ROUTERS`.
+The `testing/configuration.py` sets `PLUGINS = ['netbox_branching', 'branching_test_plugin']` (exempting the fixture plugin's `GlobalRecord` from branching), configures `DATABASES` as a `DynamicSchemaDict`, and adds `BranchAwareRouter` to `DATABASE_ROUTERS`.
 
 After model changes, generate a migration with `python netbox/manage.py makemigrations netbox_branching`
 (`testing/configuration.py` sets `DEVELOPER = True`, which NetBox requires for it). Generate migrations

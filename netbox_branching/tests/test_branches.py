@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import connection
+from django.db import connection, migrations, models
 from django.db.models.signals import pre_delete
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
@@ -20,6 +20,7 @@ from netbox_branching.choices import BranchStatusChoices
 from netbox_branching.constants import SKIP_INDEXES
 from netbox_branching.forms import BranchForm
 from netbox_branching.models import AppliedChange, Branch
+from netbox_branching.models.branches import _fake_for_branch
 from netbox_branching.provisioning import quote_ident
 from netbox_branching.signals import post_deprovision, post_merge, post_revert
 from netbox_branching.tests.utils import FastTeardownTransactionTestCase, fetchall, fetchone, provision_branch
@@ -955,3 +956,30 @@ class SnapshotTokenValidationTestCase(SimpleTestCase):
                 main_schema='public',
                 workers=1,
             )
+
+
+class FakeForBranchTestCase(SimpleTestCase):
+    """
+    _fake_for_branch() fakes a migration in a branch only when its model operations affect no model which has a table
+    in branches.
+    """
+
+    @staticmethod
+    def _migration(model_name):
+        migration = migrations.Migration('9999_test', 'branching_test_plugin')
+        migration.operations = [
+            migrations.AddField(model_name=model_name, name='note', field=models.CharField(max_length=10, default='')),
+        ]
+        return migration
+
+    def test_fake_for_branch(self):
+        cases = (
+            ('branchedrecord', False),
+            # Explicit through model, not change-logged, of a branchable model's many-to-many field (#778)
+            ('branchedrecordsite', False),
+            # Exempt from branching in testing/configuration.py
+            ('globalrecord', True),
+        )
+        for model_name, expected in cases:
+            with self.subTest(model=model_name):
+                self.assertIs(_fake_for_branch(self._migration(model_name)), expected)
