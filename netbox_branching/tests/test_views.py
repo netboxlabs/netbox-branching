@@ -1209,7 +1209,7 @@ class ChangeDiffListViewTestCase(TestCase):
         self.assertNotIn('name="_delete"', content)
         self.assertNotIn('="None', content)
         self.assertNotIn('/None"', content)
-        self.assertIn('id="export_current_view"', content)
+        self.assertIn('export=table', content)
 
         response = self.client.get(reverse('plugins:netbox_branching:changediff_list') + '?export=table')
         self.assertEqual(response.status_code, 200)
